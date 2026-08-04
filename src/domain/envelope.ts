@@ -29,6 +29,16 @@ export interface EnvelopeShape {
   rollover_policy: RolloverPolicy;
   cap_minor: Minor | null;
   sort_order: number;
+  /**
+   * The first month this envelope existed, `YYYY-MM`.
+   *
+   * Spend before it is ignored. An envelope created today has not been
+   * overspent for the past year: it was not there to overspend. Without this,
+   * every new envelope opens showing a year of accumulated "debt" that nobody
+   * ever decided not to fund, which is both wrong and the first thing the user
+   * would see. Omit it to walk the whole window.
+   */
+  since?: MonthKey;
 }
 
 export interface AllocationShape {
@@ -154,6 +164,7 @@ export function envelopeBoard(input: EnvelopeBoardInput): EnvelopeBoard {
     let carriedIn = 0;
 
     for (const month of months) {
+      if (envelope.since !== undefined && month < envelope.since) continue;
       const alloc = allocated.get(envelope.id)?.get(month) ?? 0;
       let spent = 0;
       for (const accountId of envelope.account_ids) {

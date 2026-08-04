@@ -15,7 +15,8 @@ import { AlertTriangle, ArrowRightLeft, Plus, Undo2, Wallet } from 'lucide-react
 
 import { envelopesRepo } from '@/db/repositories/planning';
 import { isLiquidAssetType } from '@/domain/accounts';
-import { monthStart } from '@/domain/dates';
+import { monthOf, monthStart } from '@/domain/dates';
+import { timestampOf } from '@/domain/id';
 import {
   coverOverspend,
   envelopeBoard,
@@ -69,7 +70,13 @@ export function EnvelopesPage() {
   const board = useMemo(
     () =>
       envelopeBoard({
-        envelopes: planning.envelopes,
+        // UUID v7 is time-sortable, so the id says when the envelope was
+        // created — and an envelope cannot have been overspent before it
+        // existed.
+        envelopes: planning.envelopes.map((e) => ({
+          ...e,
+          since: monthOf(new Date(timestampOf(e.id)).toISOString().slice(0, 10)),
+        })),
         allocations: planning.allocations,
         rows: planning.rows,
         amountOf: planning.amountOf,

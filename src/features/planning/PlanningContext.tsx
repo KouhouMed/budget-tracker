@@ -16,7 +16,7 @@ import { createContext, useContext, useMemo, type ReactNode } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 
 import { db } from '@/db/db';
-import { monthOf, trailingMonths, type MonthKey } from '@/domain/dates';
+import { addMonths, monthOf, trailingMonths, type MonthKey } from '@/domain/dates';
 import { amountSelector, buildReportRows, type AmountSelector, type ReportRow } from '@/domain/reports';
 import type {
   Budget,
@@ -48,8 +48,17 @@ export interface PlanningSnapshot {
   amountOf: AmountSelector;
   /** `YYYY-MM` of the ledger's clock. */
   month: MonthKey;
-  /** The last 12 months, oldest first. */
+  /** The last 12 months, oldest first, including the one in progress. */
   months: MonthKey[];
+  /**
+   * The last 12 **complete** months.
+   *
+   * What an average is taken over. A month that is four days old is not a
+   * month, and averaging it in as if it were understates every figure by
+   * roughly a twelfth — which for a budget seeded from actuals means budgeting
+   * less than the year actually cost, every time.
+   */
+  completeMonths: MonthKey[];
 }
 
 const PlanningContext = createContext<PlanningSnapshot | null>(null);
@@ -133,6 +142,7 @@ export function PlanningProvider({ children }: { children: ReactNode }) {
       amountOf: amountSelector('current'),
       month,
       months: trailingMonths(month, 12),
+      completeMonths: trailingMonths(addMonths(month, -1), 12),
     };
   }, [
     ledger,

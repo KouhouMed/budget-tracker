@@ -276,3 +276,29 @@ describe('fillToTarget', () => {
     expect(fillToTarget([], board, '2026-01-01', -100).changes).toEqual([]);
   });
 });
+
+describe('an envelope that did not exist yet', () => {
+  it('ignores spend from before it was created', () => {
+    const board = envelopeBoard({
+      envelopes: [envelope('food', { since: '2026-03' })],
+      allocations: [allocation('food', '2026-03', 30_000)],
+      rows: [spend('food', '2026-01', 90_000), spend('food', '2026-03', 10_000)],
+      amountOf: native,
+      months: ['2026-01', '2026-02', '2026-03'],
+    });
+    // January's 900 predates the envelope; only March counts.
+    expect(board.envelopes[0]?.history.map((h) => h.month)).toEqual(['2026-03']);
+    expect(board.envelopes[0]?.available).toBe(20_000);
+  });
+
+  it('walks the whole window when no creation month is given', () => {
+    const board = envelopeBoard({
+      envelopes: [envelope('food')],
+      allocations: [],
+      rows: [spend('food', '2026-01', 90_000)],
+      amountOf: native,
+      months: ['2026-01', '2026-02'],
+    });
+    expect(board.envelopes[0]?.available).toBe(-90_000);
+  });
+});

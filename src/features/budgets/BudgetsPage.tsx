@@ -327,8 +327,8 @@ function PlanView({
   const unit = planning.ledger.base;
 
   const averages = useMemo(
-    () => trailingAverages(planning.rows, planning.months, planning.amountOf),
-    [planning.rows, planning.months, planning.amountOf],
+    () => trailingAverages(planning.rows, planning.completeMonths, planning.amountOf),
+    [planning.rows, planning.completeMonths, planning.amountOf],
   );
 
   const setCell = (accountId: string, index: number, value: Minor): void => {
@@ -375,7 +375,7 @@ function PlanView({
             onClick={() =>
               void onWrite(
                 copyFromActuals(amounts, periods.length, averages),
-                'Set from the trailing 12-month average',
+                'Set from the last 12 complete months',
               )
             }
           >
@@ -716,10 +716,14 @@ function NewBudgetDialog({
 
   const proposal = useMemo(
     () =>
-      starterBudget(planning.rows, planning.ledger.accounts, planning.months, planning.amountOf, {
-        minimum: 500,
-      }),
-    [planning.rows, planning.ledger.accounts, planning.months, planning.amountOf],
+      starterBudget(
+        planning.rows,
+        planning.ledger.accounts,
+        planning.completeMonths,
+        planning.amountOf,
+        { minimum: 500 },
+      ),
+    [planning.rows, planning.ledger.accounts, planning.completeMonths, planning.amountOf],
   );
 
   const total = proposal.reduce((sum, line) => sum + line.monthly, 0);
@@ -742,7 +746,7 @@ function NewBudgetDialog({
       toast.toast({
         title: 'Budget created',
         description: seed
-          ? `Seeded from the last ${planning.months.length} months of actuals.`
+          ? `Seeded from the last ${planning.completeMonths.length} complete months of actuals.`
           : 'Empty — fill in the grid.',
         tone: 'success',
       });
@@ -776,7 +780,7 @@ function NewBudgetDialog({
 
           <div className="rounded-[var(--radius-card)] border border-border bg-surface-2 p-3">
             <Checkbox
-              label={`Start from the last ${planning.months.length} months of actuals`}
+              label={`Start from the last ${planning.completeMonths.length} complete months of actuals`}
               checked={seed}
               onChange={(e) => setSeed(e.target.checked)}
             />

@@ -1,7 +1,8 @@
 import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { NavLink, Outlet } from 'react-router';
-import { Loader2, Moon, Sun, Monitor, Coins, Search } from 'lucide-react';
+import { Loader2, Moon, Sun, Monitor, Coins, Search, MoreHorizontal } from 'lucide-react';
 import { cn } from '../cn';
+import { Sheet, SheetContent, SheetTrigger } from '../Sheet';
 import { useTheme, type Theme } from '../theme';
 import { useSyncCounters } from '@/sync/useSyncCounters';
 import { NAV_ITEMS } from './nav';
@@ -181,6 +182,11 @@ export function AppLayout() {
       ) : null}
 
       {/* ------------------------------------------------- mobile bottom nav */}
+      {/*
+        Five slots, and more than five destinations. The four most-used routes
+        get a slot each and everything else lives behind "More" — a bottom bar
+        that silently drops a route is a route that does not exist on a phone.
+      */}
       <nav
         aria-label="Main"
         className={cn(
@@ -189,22 +195,57 @@ export function AppLayout() {
           'pb-[env(safe-area-inset-bottom)]',
         )}
       >
-        {NAV_ITEMS.filter((item) => item.primary).map(({ to, label, icon: Icon }) => (
-          <NavLink
-            key={to}
-            to={to}
-            end={to === '/'}
-            className={({ isActive }) =>
-              cn(
-                'flex flex-col items-center gap-1 py-2.5 text-[0.6875rem] font-medium transition-colors',
-                isActive ? 'text-accent' : 'text-muted',
-              )
-            }
-          >
-            <Icon className="size-5" />
-            {label}
-          </NavLink>
-        ))}
+        {NAV_ITEMS.filter((item) => item.primary)
+          .slice(0, 4)
+          .map(({ to, label, icon: Icon }) => (
+            <NavLink
+              key={to}
+              to={to}
+              end={to === '/'}
+              className={({ isActive }) =>
+                cn(
+                  'flex flex-col items-center gap-1 py-2.5 text-[0.6875rem] font-medium transition-colors',
+                  isActive ? 'text-accent' : 'text-muted',
+                )
+              }
+            >
+              <Icon className="size-5" />
+              {label}
+            </NavLink>
+          ))}
+
+        <Sheet>
+          <SheetTrigger asChild>
+            <button
+              type="button"
+              className="flex flex-col items-center gap-1 py-2.5 text-[0.6875rem] font-medium text-muted transition-colors"
+            >
+              <MoreHorizontal className="size-5" />
+              More
+            </button>
+          </SheetTrigger>
+          <SheetContent title="Go to">
+            <div className="grid grid-cols-2 gap-2 pb-2">
+              {NAV_ITEMS.filter((item) => !item.primary || NAV_ITEMS.filter((i) => i.primary).indexOf(item) >= 4).map(
+                ({ to, label, icon: Icon }) => (
+                  <NavLink
+                    key={to}
+                    to={to}
+                    className={({ isActive }) =>
+                      cn(
+                        'flex items-center gap-3 rounded-[var(--radius-card)] px-3 py-3 text-sm font-medium',
+                        isActive ? 'bg-accent-soft text-accent' : 'bg-surface-2 text-text',
+                      )
+                    }
+                  >
+                    <Icon className="size-4 shrink-0" />
+                    {label}
+                  </NavLink>
+                ),
+              )}
+            </div>
+          </SheetContent>
+        </Sheet>
       </nav>
     </div>
   );

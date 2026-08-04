@@ -669,7 +669,10 @@ function ScheduleForm({
             </div>
 
             <p className="text-sm text-muted">
-              {describeRecurrence(rule, start)}. Next:{' '}
+              {/* The first occurrences, not the next ones: a schedule can start
+                  in the past, and calling a date in April "next" would be a lie
+                  the user has to notice for themselves. */}
+              {describeRecurrence(rule, start)}. First:{' '}
               {preview.length > 0 ? preview.map(formatDate).join(' · ') : 'never'}
             </p>
           </fieldset>
