@@ -1,0 +1,9 @@
+# Single-page app: every route is served by index.html and resolved client-side.
+#
+# The service worker's navigateFallback handles this once it is active, but the
+# very first visit to a deep link — or a hard reload before the worker installs
+# — is a real HTTP request the host must answer. Without this, /reports/net-worth
+# is a 404 on first load.
+#
+# Read by Netlify and Cloudflare Pages. Vercel uses vercel.json instead.
+/*  /index.html  200
