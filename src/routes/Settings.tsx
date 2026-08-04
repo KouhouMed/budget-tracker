@@ -5,6 +5,7 @@ import { BackupPanel } from '@/features/backup/BackupPanel';
 import { SyncPanel } from '@/features/sync/SyncPanel';
 import { PlanningProvider } from '@/features/planning/PlanningContext';
 import { RulesPanel } from '@/features/rules/RulesPanel';
+import { StoragePanel } from '@/features/pwa/StoragePanel';
 import {
   Card,
   CardBody,
@@ -56,6 +57,7 @@ export function Settings() {
 
         <BackupPanel />
         <SyncPanel />
+        <StoragePanel />
 
         <PlanningProvider>
           <RulesPanel />

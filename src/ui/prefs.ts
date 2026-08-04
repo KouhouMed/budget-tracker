@@ -22,6 +22,10 @@ export const PREF_KEYS = {
   savedViews: 'filters.savedViews',
   /** ISO timestamp of the last full-ledger backup, or null if never. */
   lastBackupAt: 'backup.lastExportedAt',
+  /** Recurring-spend candidates the user has said they know about. */
+  dismissedRecurring: 'reports.dismissedRecurring',
+  /** When the install prompt was last dismissed, so it does not nag. */
+  installPromptDismissedAt: 'pwa.installDismissedAt',
 } as const;
 
 /**

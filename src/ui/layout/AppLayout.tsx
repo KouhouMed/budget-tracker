@@ -19,6 +19,15 @@ const CommandPalette = lazy(() =>
   import('@/features/search/CommandPalette').then((m) => ({ default: m.CommandPalette })),
 );
 
+/**
+ * The install bar only ever renders when the browser has offered a prompt, so
+ * loading it lazily costs nothing on the overwhelming majority of visits and
+ * keeps the PWA plumbing out of the first-paint bundle.
+ */
+const InstallPrompt = lazy(() =>
+  import('@/features/pwa/InstallPrompt').then((m) => ({ default: m.InstallPrompt })),
+);
+
 const THEME_CYCLE: Theme[] = ['light', 'dark', 'system'];
 const THEME_ICONS = { light: Sun, dark: Moon, system: Monitor } as const;
 const THEME_LABELS = { light: 'Light theme', dark: 'Dark theme', system: 'Follow system theme' } as const;
@@ -180,6 +189,10 @@ export function AppLayout() {
           <CommandPalette open onOpenChange={setSearchOpen} />
         </Suspense>
       ) : null}
+
+      <Suspense fallback={null}>
+        <InstallPrompt />
+      </Suspense>
 
       {/* ------------------------------------------------- mobile bottom nav */}
       {/*
