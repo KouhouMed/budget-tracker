@@ -1,0 +1,22 @@
+node_modules
+dist
+dist-ssr
+dev-dist
+.env
+.env.local
+.env.*.local
+*.local
+
+# editor / os
+.DS_Store
+.idea
+.vscode/*
+!.vscode/extensions.json
+Thumbs.db
+
+# build / tooling caches
+*.tsbuildinfo
+coverage
+.vite
+.playwright-mcp
+test-results

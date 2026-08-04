@@ -1,0 +1,160 @@
+@import 'tailwindcss';
+
+/* Tailwind v4 defaults to a media-query dark mode; this app has an explicit
+   three-way toggle (light / dark / system), so dark is driven by a class the
+   theme provider sets on <html>. */
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* ---------------------------------------------------------------------------
+   Semantic tokens
+   ---------------------------------------------------------------------------
+   Components only ever reference the semantic name (surface, muted, accent),
+   never a raw colour. Retheming is then a matter of changing these two blocks.
+*/
+:root {
+  --bt-bg: oklch(98.4% 0.003 250);
+  --bt-surface: oklch(100% 0 0);
+  --bt-surface-2: oklch(96.8% 0.004 250);
+  --bt-border: oklch(91% 0.006 250);
+  --bt-border-strong: oklch(84% 0.008 250);
+  --bt-text: oklch(21% 0.02 258);
+  --bt-muted: oklch(50% 0.015 258);
+  --bt-faint: oklch(64% 0.012 258);
+
+  --bt-accent: oklch(54% 0.19 268);
+  --bt-accent-hover: oklch(48% 0.19 268);
+  --bt-accent-fg: oklch(100% 0 0);
+  --bt-accent-soft: oklch(94% 0.03 268);
+
+  --bt-positive: oklch(58% 0.14 155);
+  --bt-positive-soft: oklch(94% 0.04 155);
+  --bt-negative: oklch(57% 0.2 24);
+  --bt-negative-soft: oklch(95% 0.03 24);
+  --bt-warning: oklch(70% 0.15 75);
+  --bt-warning-soft: oklch(95% 0.05 75);
+
+  --bt-ring: oklch(54% 0.19 268 / 45%);
+  --bt-shadow: 0 1px 2px oklch(21% 0.02 258 / 6%), 0 8px 24px -12px oklch(21% 0.02 258 / 18%);
+
+  --bt-radius: 0.625rem;
+}
+
+.dark {
+  --bt-bg: oklch(17% 0.012 262);
+  --bt-surface: oklch(21% 0.014 262);
+  --bt-surface-2: oklch(25% 0.016 262);
+  --bt-border: oklch(30% 0.016 262);
+  --bt-border-strong: oklch(38% 0.018 262);
+  --bt-text: oklch(96% 0.004 250);
+  --bt-muted: oklch(72% 0.012 258);
+  --bt-faint: oklch(58% 0.014 258);
+
+  --bt-accent: oklch(68% 0.16 268);
+  --bt-accent-hover: oklch(74% 0.16 268);
+  --bt-accent-fg: oklch(17% 0.012 262);
+  --bt-accent-soft: oklch(30% 0.06 268);
+
+  --bt-positive: oklch(74% 0.15 155);
+  --bt-positive-soft: oklch(30% 0.05 155);
+  --bt-negative: oklch(70% 0.17 24);
+  --bt-negative-soft: oklch(30% 0.06 24);
+  --bt-warning: oklch(80% 0.14 75);
+  --bt-warning-soft: oklch(32% 0.06 75);
+
+  --bt-ring: oklch(68% 0.16 268 / 50%);
+  --bt-shadow: 0 1px 2px oklch(0% 0 0 / 40%), 0 8px 24px -12px oklch(0% 0 0 / 60%);
+}
+
+@theme inline {
+  --color-bg: var(--bt-bg);
+  --color-surface: var(--bt-surface);
+  --color-surface-2: var(--bt-surface-2);
+  --color-border: var(--bt-border);
+  --color-border-strong: var(--bt-border-strong);
+  --color-text: var(--bt-text);
+  --color-muted: var(--bt-muted);
+  --color-faint: var(--bt-faint);
+
+  --color-accent: var(--bt-accent);
+  --color-accent-hover: var(--bt-accent-hover);
+  --color-accent-fg: var(--bt-accent-fg);
+  --color-accent-soft: var(--bt-accent-soft);
+
+  --color-positive: var(--bt-positive);
+  --color-positive-soft: var(--bt-positive-soft);
+  --color-negative: var(--bt-negative);
+  --color-negative-soft: var(--bt-negative-soft);
+  --color-warning: var(--bt-warning);
+  --color-warning-soft: var(--bt-warning-soft);
+
+  --radius-card: var(--bt-radius);
+  --shadow-card: var(--bt-shadow);
+
+  --font-sans:
+    ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial,
+    'Noto Sans', sans-serif;
+  --font-mono:
+    ui-monospace, 'SF Mono', SFMono-Regular, 'JetBrains Mono', 'Cascadia Code', Menlo,
+    Consolas, monospace;
+}
+
+@layer base {
+  * {
+    border-color: var(--bt-border);
+  }
+
+  html {
+    color-scheme: light;
+    -webkit-text-size-adjust: 100%;
+  }
+
+  .dark html,
+  html.dark {
+    color-scheme: dark;
+  }
+
+  body {
+    background-color: var(--bt-bg);
+    color: var(--bt-text);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+    /* Safe areas: the bottom nav sits on the home indicator otherwise. */
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--bt-accent);
+    outline-offset: 2px;
+  }
+
+  /* Money and other figures line up only with tabular figures. */
+  .tabular {
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: 'tnum';
+  }
+
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--bt-border-strong);
+    border-radius: 999px;
+    border: 2px solid transparent;
+    background-clip: content-box;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

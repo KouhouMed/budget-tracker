@@ -1,0 +1,632 @@
+import 'fake-indexeddb/auto';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+
+import { compare } from '@/domain/hlc';
+import { SYNCED_TABLES, type SyncedTable } from '@/domain/types';
+import { createDb, type BudgetDb } from '@/db/db';
+import { initContext, resetContext } from '@/db/context';
+import { createAccountsRepository } from '@/db/repositories/accounts';
+import { createTransactionsRepository, createSplitsRepository } from '@/db/repositories/ledger';
+import { createConflictLogRepository, createOutboxRepository, createSyncStateRepository } from '@/db/repositories/local';
+
+import { push } from './push';
+import { pull } from './pull';
+import { SyncEngine } from './engine';
+import { NullTransport, type Row, type SyncTransport } from './transport';
+import { useSyncStore } from './store';
+
+// ---------------------------------------------------------------------------
+// A mock Supabase: an in-memory table store with the same contract.
+// ---------------------------------------------------------------------------
+
+class MockTransport implements SyncTransport {
+  readonly enabled = true;
+  readonly tables = new Map<SyncedTable, Map<string, Row>>();
+  userId: string | null = 'user-1';
+
+  upsertCalls: Array<{ table: SyncedTable; rows: Row[] }> = [];
+  /** Set to make the next upsert throw, simulating a dropped connection. */
+  failNextUpsert: string | null = null;
+
+  private listeners = new Set<() => void>();
+
+  constructor() {
+    for (const t of SYNCED_TABLES) this.tables.set(t, new Map());
+  }
+
+  async getUserId(): Promise<string | null> {
+    return this.userId;
+  }
+
+  async upsert(table: SyncedTable, rows: Row[]): Promise<void> {
+    if (this.failNextUpsert) {
+      const message = this.failNextUpsert;
+      this.failNextUpsert = null;
+      throw new Error(message);
+    }
+    this.upsertCalls.push({ table, rows: rows.map((r) => ({ ...r })) });
+    const store = this.tables.get(table) as Map<string, Row>;
+    for (const row of rows) store.set(row['id'] as string, { ...row });
+  }
+
+  async fetchSince(table: SyncedTable, cursor: string | null, limit: number): Promise<Row[]> {
+    const store = this.tables.get(table) as Map<string, Row>;
+    return [...store.values()]
+      .filter((r) => cursor === null || compare(r['updated_at'] as string, cursor) > 0)
+      .sort((a, b) => compare(a['updated_at'] as string, b['updated_at'] as string))
+      .slice(0, limit)
+      .map((r) => ({ ...r }));
+  }
+
+  async fetchSplitsForTransactions(transactionIds: string[]): Promise<Row[]> {
+    const wanted = new Set(transactionIds);
+    const store = this.tables.get('splits') as Map<string, Row>;
+    return [...store.values()]
+      .filter((r) => wanted.has(r['transaction_id'] as string))
+      .map((r) => ({ ...r }));
+  }
+
+  subscribe(onChange: () => void): () => void {
+    this.listeners.add(onChange);
+    return () => this.listeners.delete(onChange);
+  }
+
+  emitChange(): void {
+    for (const l of this.listeners) l();
+  }
+
+  /** Seed a row as if another device had written it. */
+  seed(table: SyncedTable, row: Row): void {
+    (this.tables.get(table) as Map<string, Row>).set(row['id'] as string, { ...row });
+  }
+
+  rows(table: SyncedTable): Row[] {
+    return [...(this.tables.get(table) as Map<string, Row>).values()];
+  }
+}
+
+// ---------------------------------------------------------------------------
+
+let db: BudgetDb;
+let transport: MockTransport;
+let counter = 0;
+
+const account = (name: string) => ({
+  parent_id: null,
+  name,
+  type: 'EXPENSE' as const,
+  commodity: 'EUR',
+  code: null,
+  description: null,
+  notes: null,
+  placeholder: false,
+  hidden: false,
+  color: null,
+  icon: null,
+  sort_order: 0,
+  closed: false,
+  legacy_id: null,
+});
+
+const draftTx = (description = 'Groceries') => ({
+  date_posted: '2026-01-15',
+  date_entered: '2026-01-15T10:00:00.000Z',
+  description,
+  num: null,
+  currency: 'EUR',
+  notes: null,
+  payee_id: null,
+  tags: [] as string[],
+  legacy_id: null,
+});
+
+const draftSplit = (account_id: string, value_minor: number) => ({
+  transaction_id: '',
+  account_id,
+  value_minor,
+  quantity_minor: value_minor,
+  memo: null,
+  action: null,
+  reconcile_state: 'n' as const,
+  reconcile_date: null,
+});
+
+beforeEach(async () => {
+  db = createDb(`sync-test-${Date.now()}-${counter++}`);
+  await db.open();
+  await initContext(db);
+  transport = new MockTransport();
+  useSyncStore.getState().reset();
+});
+
+afterEach(async () => {
+  await db.delete();
+  resetContext();
+});
+
+describe('push', () => {
+  it('drains the outbox and upserts every row', async () => {
+    const accounts = createAccountsRepository(db);
+    await accounts.put(account('Food'));
+    await accounts.put(account('Rent'));
+
+    const result = await push(transport, { database: db, userId: 'user-1' });
+
+    expect(result.pushed).toBe(2);
+    expect(result.remaining).toBe(0);
+    expect(transport.rows('accounts')).toHaveLength(2);
+    expect(await createOutboxRepository(db).count()).toBe(0);
+  });
+
+  it('stamps user_id from the session so RLS accepts the row', async () => {
+    await createAccountsRepository(db).put(account('Food'));
+    await push(transport, { database: db, userId: 'user-42' });
+    expect(transport.rows('accounts')[0]?.['user_id']).toBe('user-42');
+  });
+
+  it('is idempotent — pushing twice changes nothing', async () => {
+    await createAccountsRepository(db).put(account('Food'));
+
+    const first = await push(transport, { database: db, userId: 'user-1' });
+    const second = await push(transport, { database: db, userId: 'user-1' });
+
+    expect(first.pushed).toBe(1);
+    expect(second.pushed).toBe(0);
+    expect(transport.rows('accounts')).toHaveLength(1);
+  });
+
+  it('is safe to interrupt — an interrupted push leaves the outbox intact', async () => {
+    const accounts = createAccountsRepository(db);
+    await accounts.put(account('Food'));
+    await accounts.put(account('Rent'));
+
+    transport.failNextUpsert = 'network went away';
+    await expect(push(transport, { database: db, userId: 'user-1' })).rejects.toThrow(
+      'network went away',
+    );
+
+    // Nothing acked, so nothing was lost.
+    expect(await createOutboxRepository(db).count()).toBe(2);
+
+    // The retry delivers everything, exactly once.
+    const retry = await push(transport, { database: db, userId: 'user-1' });
+    expect(retry.pushed).toBe(2);
+    expect(retry.remaining).toBe(0);
+    expect(transport.rows('accounts')).toHaveLength(2);
+  });
+
+  it('re-sending an already-delivered batch is harmless', async () => {
+    await createAccountsRepository(db).put(account('Food'));
+
+    // Deliver the rows, then put the outbox entries back as if the ack was lost.
+    const outbox = createOutboxRepository(db);
+    const entries = await outbox.all();
+    await push(transport, { database: db, userId: 'user-1' });
+    await db.outbox.bulkAdd(entries.map((e) => ({ ...e, seq: undefined })));
+
+    await push(transport, { database: db, userId: 'user-1' });
+
+    expect(transport.rows('accounts')).toHaveLength(1);
+  });
+
+  it('collapses a put and a later delete of the same row into one upsert', async () => {
+    const accounts = createAccountsRepository(db);
+    const a = await accounts.put(account('Food'));
+    await accounts.remove(a.id);
+
+    await push(transport, { database: db, userId: 'user-1' });
+
+    const accountUpserts = transport.upsertCalls.filter((c) => c.table === 'accounts');
+    expect(accountUpserts).toHaveLength(1);
+    expect(accountUpserts[0]?.rows).toHaveLength(1);
+    expect(transport.rows('accounts')[0]?.['deleted_at']).toEqual(expect.any(String));
+  });
+
+  it('never splits a transaction from its splits across batches', async () => {
+    const transactions = createTransactionsRepository(db);
+    for (let i = 0; i < 5; i++) {
+      await transactions.save(draftTx(`tx ${i}`), [
+        draftSplit('bank', -100),
+        draftSplit('food', 100),
+      ]);
+    }
+
+    // A batch size that would otherwise cut a group in half.
+    await push(transport, { database: db, userId: 'user-1', batchSize: 2 });
+
+    expect(transport.rows('transactions')).toHaveLength(5);
+    expect(transport.rows('splits')).toHaveLength(10);
+
+    // Every delivered transaction arrived with both of its splits.
+    for (const t of transport.rows('transactions')) {
+      const splits = transport.rows('splits').filter((s) => s['transaction_id'] === t['id']);
+      expect(splits).toHaveLength(2);
+    }
+  });
+
+  it('upserts parents before children', async () => {
+    await createTransactionsRepository(db).save(draftTx(), [
+      draftSplit('bank', -100),
+      draftSplit('food', 100),
+    ]);
+    await push(transport, { database: db, userId: 'user-1' });
+
+    const order = transport.upsertCalls.map((c) => c.table);
+    expect(order.indexOf('transactions')).toBeLessThan(order.indexOf('splits'));
+  });
+
+  it('does nothing with a disabled transport', async () => {
+    await createAccountsRepository(db).put(account('Food'));
+    const result = await push(new NullTransport(), { database: db });
+    expect(result.pushed).toBe(0);
+    expect(result.remaining).toBe(1);
+  });
+});
+
+describe('pull', () => {
+  const remoteAccount = (id: string, name: string, updated_at: string): Row => ({
+    id,
+    user_id: 'user-1',
+    updated_at,
+    deleted_at: null,
+    parent_id: null,
+    name,
+    type: 'EXPENSE',
+    commodity: 'EUR',
+    code: null,
+    description: null,
+    notes: null,
+    placeholder: false,
+    hidden: false,
+    color: null,
+    icon: null,
+    sort_order: 0,
+    closed: false,
+    legacy_id: null,
+  });
+
+  it('applies remote rows and advances the cursor', async () => {
+    transport.seed('accounts', remoteAccount('a1', 'Remote Food', '2026-01-01T00:00:00.000Z|00001|other'));
+
+    const result = await pull(transport, { database: db });
+
+    expect(result.applied).toBe(1);
+    expect(result.cursor).toBe('2026-01-01T00:00:00.000Z|00001|other');
+
+    const stored = await createAccountsRepository(db).get('a1');
+    expect(stored?.name).toBe('Remote Food');
+  });
+
+  it('does not re-queue merged rows for push', async () => {
+    transport.seed('accounts', remoteAccount('a1', 'Remote', '2026-01-01T00:00:00.000Z|00001|other'));
+    await pull(transport, { database: db });
+    expect(await createOutboxRepository(db).count()).toBe(0);
+  });
+
+  it('only fetches rows past the cursor on the next run', async () => {
+    transport.seed('accounts', remoteAccount('a1', 'One', '2026-01-01T00:00:00.000Z|00001|other'));
+    await pull(transport, { database: db });
+
+    transport.seed('accounts', remoteAccount('a2', 'Two', '2026-02-01T00:00:00.000Z|00001|other'));
+    const second = await pull(transport, { database: db });
+
+    expect(second.applied).toBe(1);
+    expect(await createAccountsRepository(db).count()).toBe(2);
+  });
+
+  it('resolves last-write-wins in favour of the newer HLC', async () => {
+    const accounts = createAccountsRepository(db);
+    const local = await accounts.put({ ...account('Local wins'), id: 'a1' });
+
+    // Remote is older than the local write.
+    transport.seed('accounts', remoteAccount('a1', 'Remote loses', '2020-01-01T00:00:00.000Z|00001|other'));
+
+    const result = await pull(transport, { database: db });
+
+    expect(result.applied).toBe(0);
+    expect(result.conflicts).toBe(1);
+    expect((await accounts.get('a1'))?.name).toBe('Local wins');
+    expect(local.updated_at > '2020-01-01T00:00:00.000Z|00001|other').toBe(true);
+  });
+
+  it('lets a newer remote row win and records the overwrite', async () => {
+    const accounts = createAccountsRepository(db);
+    await accounts.put({ ...account('Local loses'), id: 'a1' });
+
+    transport.seed('accounts', remoteAccount('a1', 'Remote wins', '2099-01-01T00:00:00.000Z|00001|other'));
+
+    const result = await pull(transport, { database: db });
+
+    expect(result.applied).toBe(1);
+    expect(result.conflicts).toBe(1);
+    expect((await accounts.get('a1'))?.name).toBe('Remote wins');
+
+    // The losing local row is inspectable, not silently gone.
+    const log = await createConflictLogRepository(db).recent();
+    expect(log).toHaveLength(1);
+    expect(log[0]).toMatchObject({ table: 'accounts', row_id: 'a1', winner: 'remote' });
+    expect((log[0]?.local as Row)['name']).toBe('Local loses');
+  });
+
+  it('does not log a conflict when the local row has nothing pending', async () => {
+    const accounts = createAccountsRepository(db);
+    await accounts.put({ ...account('Local'), id: 'a1' });
+    await push(transport, { database: db, userId: 'user-1' });
+
+    transport.seed('accounts', remoteAccount('a1', 'Newer', '2099-01-01T00:00:00.000Z|00001|other'));
+    const result = await pull(transport, { database: db });
+
+    expect(result.applied).toBe(1);
+    expect(result.conflicts).toBe(0);
+    expect(await createConflictLogRepository(db).count()).toBe(0);
+  });
+
+  it('merges a transaction and its splits as one unit', async () => {
+    const tx: Row = {
+      id: 't1',
+      user_id: 'user-1',
+      updated_at: '2026-01-01T00:00:00.000Z|00001|other',
+      deleted_at: null,
+      ...draftTx('Remote transaction'),
+    };
+    const mkSplit = (id: string, value: number): Row => ({
+      id,
+      user_id: 'user-1',
+      updated_at: '2026-01-01T00:00:00.000Z|00001|other',
+      deleted_at: null,
+      transaction_id: 't1',
+      account_id: 'acct',
+      value_minor: value,
+      quantity_minor: value,
+      memo: null,
+      action: null,
+      reconcile_state: 'n',
+      reconcile_date: null,
+    });
+
+    transport.seed('transactions', tx);
+    transport.seed('splits', mkSplit('s1', -4000));
+    transport.seed('splits', mkSplit('s2', 4000));
+
+    const result = await pull(transport, { database: db });
+
+    expect(result.rejectedUnbalanced).toBe(0);
+    const stored = await createTransactionsRepository(db).withSplits('t1');
+    expect(stored?.transaction.description).toBe('Remote transaction');
+    expect(stored?.splits).toHaveLength(2);
+    expect(stored?.splits.reduce((n, s) => n + s.value_minor, 0)).toBe(0);
+  });
+
+  it('replaces the split set wholesale, tombstoning splits the server dropped', async () => {
+    const transactions = createTransactionsRepository(db);
+    const splits = createSplitsRepository(db);
+
+    const saved = await transactions.save(draftTx(), [
+      draftSplit('bank', -4000),
+      draftSplit('food', 2500),
+      draftSplit('household', 1500),
+    ]);
+    const transactionId = saved.transaction.id;
+
+    const stamp = '2099-01-01T00:00:00.000Z|00001|other';
+    transport.seed('transactions', {
+      ...(saved.transaction as unknown as Row),
+      updated_at: stamp,
+      description: 'Server version',
+    });
+    // The server has only two splits now.
+    transport.seed('splits', {
+      ...(saved.splits[0] as unknown as Row),
+      updated_at: stamp,
+      value_minor: -4000,
+    });
+    transport.seed('splits', {
+      ...(saved.splits[1] as unknown as Row),
+      updated_at: stamp,
+      value_minor: 4000,
+    });
+
+    await pull(transport, { database: db });
+
+    const live = await splits.forTransaction(transactionId);
+    expect(live).toHaveLength(2);
+    expect(live.reduce((n, s) => n + s.value_minor, 0)).toBe(0);
+
+    const dropped = (await splits.getAllRaw()).find((s) => s.id === saved.splits[2]?.id);
+    expect(dropped?.deleted_at).toEqual(expect.any(String));
+  });
+
+  it('refuses a merge that would leave a transaction unbalanced', async () => {
+    const stamp = '2026-01-01T00:00:00.000Z|00001|other';
+    transport.seed('transactions', {
+      id: 't1',
+      user_id: 'user-1',
+      updated_at: stamp,
+      deleted_at: null,
+      ...draftTx(),
+    });
+    transport.seed('splits', {
+      id: 's1',
+      user_id: 'user-1',
+      updated_at: stamp,
+      deleted_at: null,
+      transaction_id: 't1',
+      account_id: 'acct',
+      value_minor: -4000,
+      quantity_minor: -4000,
+      memo: null,
+      action: null,
+      reconcile_state: 'n',
+      reconcile_date: null,
+    });
+
+    const result = await pull(transport, { database: db });
+
+    expect(result.rejectedUnbalanced).toBe(1);
+    expect(await createTransactionsRepository(db).count()).toBe(0);
+    expect(await createSplitsRepository(db).count()).toBe(0);
+  });
+
+  it('does nothing with a disabled transport', async () => {
+    const result = await pull(new NullTransport(), { database: db });
+    expect(result.applied).toBe(0);
+    expect(result.cursor).toBeNull();
+  });
+});
+
+describe('push/pull round trip', () => {
+  it('carries a ledger from one device to another', async () => {
+    // Device A writes.
+    const transactions = createTransactionsRepository(db);
+    const accounts = createAccountsRepository(db);
+    const bank = await accounts.put(account('Bank'));
+    const food = await accounts.put(account('Food'));
+    await transactions.save(draftTx('Dinner'), [
+      draftSplit(bank.id, -4500),
+      draftSplit(food.id, 4500),
+    ]);
+
+    await push(transport, { database: db, userId: 'user-1' });
+
+    // Device B starts empty and pulls.
+    const dbB = createDb(`sync-device-b-${Date.now()}`);
+    await dbB.open();
+    resetContext();
+    await initContext(dbB);
+
+    const result = await pull(transport, { database: dbB });
+
+    expect(result.applied).toBeGreaterThan(0);
+    expect(await createAccountsRepository(dbB).count()).toBe(2);
+
+    const mirrored = await createTransactionsRepository(dbB).getAll();
+    expect(mirrored).toHaveLength(1);
+    expect(mirrored[0]?.description).toBe('Dinner');
+
+    const mirroredSplits = await createSplitsRepository(dbB).forTransaction(
+      mirrored[0]?.id as string,
+    );
+    expect(mirroredSplits).toHaveLength(2);
+    expect(mirroredSplits.reduce((n, s) => n + s.value_minor, 0)).toBe(0);
+
+    // Device B has nothing to push back — merged rows never enter the outbox.
+    expect(await createOutboxRepository(dbB).count()).toBe(0);
+
+    await dbB.delete();
+  });
+
+  it('leaves the cursor where a second pull is a no-op', async () => {
+    await createAccountsRepository(db).put(account('Food'));
+    await push(transport, { database: db, userId: 'user-1' });
+
+    const dbB = createDb(`sync-device-c-${Date.now()}`);
+    await dbB.open();
+    resetContext();
+    await initContext(dbB);
+
+    await pull(transport, { database: dbB });
+    const second = await pull(transport, { database: dbB });
+
+    expect(second.applied).toBe(0);
+    const state = await createSyncStateRepository(dbB).get();
+    expect(state?.last_pull_cursor).not.toBeNull();
+
+    await dbB.delete();
+  });
+});
+
+describe('SyncEngine', () => {
+  it('reports disabled when sync is not configured', async () => {
+    const engine = new SyncEngine({ database: db, transport: new NullTransport() });
+    await engine.syncNow();
+    expect(useSyncStore.getState().status).toBe('disabled');
+  });
+
+  it('reports signed-out when nobody is signed in', async () => {
+    transport.userId = null;
+    const engine = new SyncEngine({ database: db, transport });
+    await engine.syncNow();
+    expect(useSyncStore.getState().status).toBe('signed-out');
+  });
+
+  it('pushes then pulls and lands on idle', async () => {
+    await createAccountsRepository(db).put(account('Food'));
+
+    const engine = new SyncEngine({ database: db, transport });
+    const result = await engine.syncNow();
+
+    expect(result.push.pushed).toBe(1);
+    const state = useSyncStore.getState();
+    expect(state.status).toBe('idle');
+    expect(state.pendingCount).toBe(0);
+    expect(state.lastSyncedAt).toEqual(expect.any(String));
+    expect(state.error).toBeNull();
+  });
+
+  it('surfaces an error and keeps the pending count', async () => {
+    await createAccountsRepository(db).put(account('Food'));
+    transport.failNextUpsert = 'boom';
+
+    const engine = new SyncEngine({ database: db, transport });
+    await expect(engine.syncNow()).rejects.toThrow('boom');
+
+    const state = useSyncStore.getState();
+    expect(state.status).toBe('error');
+    expect(state.error).toBe('boom');
+    expect(state.pendingCount).toBe(1);
+  });
+
+  it('collapses concurrent triggers onto one run', async () => {
+    const engine = new SyncEngine({ database: db, transport });
+    const spy = vi.spyOn(transport, 'getUserId');
+
+    await Promise.all([engine.syncNow(), engine.syncNow(), engine.syncNow()]);
+
+    // One run for the first call, plus at most one queued follow-up.
+    expect(spy.mock.calls.length).toBeLessThanOrEqual(2);
+  });
+
+  it('syncs on a realtime change from another device', async () => {
+    const engine = new SyncEngine({ database: db, transport, intervalMs: 10_000 });
+    const stop = engine.start();
+
+    await vi.waitFor(() => expect(useSyncStore.getState().lastSyncedAt).not.toBeNull());
+
+    const before = useSyncStore.getState().lastSyncedAt;
+    transport.seed('accounts', {
+      id: 'remote-1',
+      user_id: 'user-1',
+      updated_at: '2099-01-01T00:00:00.000Z|00001|other',
+      deleted_at: null,
+      parent_id: null,
+      name: 'From another device',
+      type: 'EXPENSE',
+      commodity: 'EUR',
+      code: null,
+      description: null,
+      notes: null,
+      placeholder: false,
+      hidden: false,
+      color: null,
+      icon: null,
+      sort_order: 0,
+      closed: false,
+      legacy_id: null,
+    });
+    transport.emitChange();
+
+    await vi.waitFor(async () => {
+      expect(await createAccountsRepository(db).get('remote-1')).toBeDefined();
+    });
+    expect(before).not.toBeNull();
+
+    stop();
+  });
+
+  it('stops cleanly', () => {
+    const engine = new SyncEngine({ database: db, transport, intervalMs: 10_000 });
+    const stop = engine.start();
+    expect(() => stop()).not.toThrow();
+    expect(() => engine.stop()).not.toThrow();
+  });
+});

@@ -1,0 +1,137 @@
+# Supabase setup
+
+Sync is **optional**. The app runs fully offline without any of this — local
+ledger, import, reports, everything. Do this only when you want the same data on
+your phone and your laptop.
+
+Takes about five minutes.
+
+---
+
+## 1. Create the project
+
+1. Go to <https://supabase.com/dashboard> and sign in.
+2. **New project**.
+   - **Name**: `budget-tracker`
+   - **Database password**: generate one and save it in your password manager.
+     You will not need it for the app, only for direct database access.
+   - **Region**: pick the one closest to you.
+3. Wait for provisioning to finish (~2 minutes).
+
+## 2. Run the migrations
+
+In the dashboard, open **SQL Editor** → **New query**.
+
+Run the files in `supabase/migrations/` **in numerical order**, one at a time.
+Paste the whole file, press **Run**, confirm it says *Success*, then move to the
+next.
+
+| # | File | What it does |
+|---|---|---|
+| 1 | `0001_helpers.sql` | `hlc_now()` and the `updated_at` trigger function |
+| 2 | `0002_core_ledger.sql` | commodities, prices, accounts, payees, transactions, splits |
+| 3 | `0003_planning.sql` | budgets, envelopes, goals, scheduled transactions, rules |
+| 4 | `0004_indexes.sql` | every index, including the `(user_id, updated_at)` pull cursors |
+| 5 | `0005_rls.sql` | row-level security + `updated_at` triggers |
+| 6 | `0006_balance_trigger.sql` | the deferred `sum(value_minor) = 0` constraint |
+
+Order matters: later files reference tables and functions the earlier ones
+create.
+
+> Using the Supabase CLI instead? `supabase link --project-ref <ref>` then
+> `supabase db push` applies the same files.
+
+## 3. Turn on email auth
+
+**Authentication** → **Providers** → **Email**: make sure it is enabled.
+
+For a personal install, also go to **Authentication** → **Sign In / Providers**
+and turn **Confirm email** *off*. Otherwise your first sign-in waits on a
+confirmation mail.
+
+## 4. Create your user
+
+**Authentication** → **Users** → **Add user** → **Create new user**.
+Enter the email and password you will sign in with, and tick *Auto Confirm User*.
+
+## 5. Get the keys
+
+**Project Settings** → **API**:
+
+- **Project URL** — looks like `https://abcdefghijklm.supabase.co`
+- **Project API keys** → **anon** / **public** — a long JWT
+
+Only ever copy the **anon** key. The **service_role** key bypasses row-level
+security; it must never be in a client bundle, a `VITE_*` variable, or a commit.
+
+## 6. Fill in `.env.local`
+
+In the project root, copy `.env.example` to `.env.local` and paste both values:
+
+```sh
+cp .env.example .env.local
+```
+
+```dotenv
+VITE_SUPABASE_URL=https://abcdefghijklm.supabase.co
+VITE_SUPABASE_ANON_KEY=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
+```
+
+`.env.local` is gitignored. Restart `npm run dev` — Vite only reads env files at
+startup.
+
+## 7. Sign in
+
+Open the app → **Settings** → **Sync**. It should now offer a sign-in form
+instead of "not configured". Sign in with the user from step 4.
+
+The first sync pushes your whole local ledger up. On a second device, install
+the app, sign in with the same account, and it pulls everything down.
+
+---
+
+## Verifying it worked
+
+In the SQL editor:
+
+```sql
+-- Row counts per table for the signed-in user.
+select 'accounts' as t, count(*) from public.accounts
+union all select 'transactions', count(*) from public.transactions
+union all select 'splits', count(*) from public.splits;
+
+-- Every transaction must balance. This should return zero rows.
+select transaction_id, sum(value_minor) as imbalance
+from public.splits
+where deleted_at is null
+group by transaction_id
+having sum(value_minor) <> 0;
+
+-- RLS must be on everywhere. Every row should say true.
+select relname, relrowsecurity
+from pg_class
+where relnamespace = 'public'::regnamespace and relkind = 'r'
+order by relname;
+```
+
+## Troubleshooting
+
+**"new row violates row-level security policy"**
+You are not signed in, or the row's `user_id` is not yours. Sign out and back in
+from Settings → Sync; push stamps `user_id` from the live session.
+
+**"transaction … does not balance"**
+The balance trigger did its job and rejected a bad write. The client should
+never produce one; if you see this, the transaction in the message is worth
+inspecting in Settings → Data health.
+
+**Nothing syncs and Settings says "not configured"**
+`.env.local` is missing, misspelled, or the dev server was not restarted. The
+variables must be named exactly `VITE_SUPABASE_URL` and
+`VITE_SUPABASE_ANON_KEY` — Vite only exposes `VITE_`-prefixed variables to the
+client.
+
+**Realtime updates do not arrive**
+Realtime is enabled per table. **Database** → **Replication** → add the tables
+you care about (at minimum `transactions` and `splits`). Sync still works
+without it — it falls back to the 60-second timer and sync-on-focus.
