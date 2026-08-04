@@ -34,9 +34,14 @@ next.
 | 4 | `0004_indexes.sql` | every index, including the `(user_id, updated_at)` pull cursors |
 | 5 | `0005_rls.sql` | row-level security + `updated_at` triggers |
 | 6 | `0006_balance_trigger.sql` | the deferred `sum(value_minor) = 0` constraint |
+| 7 | `0007_price_plausibility.sql` | `prices.implausible` — the FX plausibility guard |
 
 Order matters: later files reference tables and functions the earlier ones
 create.
+
+If you set the project up before `0007` existed, just run that one file now —
+it is `add column if not exists`, so it is safe to run again on a database that
+already has it. Without it, pushing prices fails on an unknown column.
 
 > Using the Supabase CLI instead? `supabase link --project-ref <ref>` then
 > `supabase db push` applies the same files.
@@ -95,6 +100,14 @@ the app, sign in with the same account, and it pulls everything down.
 In the SQL editor:
 
 ```sql
+-- All 7 migrations applied? Expect 16 tables and implausible = true.
+select
+  (select count(*) from pg_class
+    where relnamespace = 'public'::regnamespace and relkind = 'r') as tables,
+  (select count(*) = 1 from information_schema.columns
+    where table_schema = 'public' and table_name = 'prices'
+      and column_name = 'implausible') as has_0007;
+
 -- Row counts per table for the signed-in user.
 select 'accounts' as t, count(*) from public.accounts
 union all select 'transactions', count(*) from public.transactions
