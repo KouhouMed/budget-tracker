@@ -10,6 +10,17 @@ import {
   formatMonth,
   formatMonthShort,
   formatDate,
+  addDays,
+  addMonthsToDate,
+  addYearsToDate,
+  daysBetween,
+  daysInMonth,
+  fromDayNumber,
+  isoDate,
+  monthsBetween,
+  partsOf,
+  toDayNumber,
+  weekdayOf,
   inDateRange,
 } from './dates';
 
@@ -84,5 +95,63 @@ describe('inDateRange', () => {
   it('treats a null bound as open-ended', () => {
     expect(inDateRange('1999-01-01', null, '2026-01-31')).toBe(true);
     expect(inDateRange('2099-01-01', '2026-01-01', null)).toBe(true);
+  });
+});
+
+describe('day arithmetic', () => {
+  it('adds and subtracts days across month and year boundaries', () => {
+    expect(addDays('2026-08-31', 1)).toBe('2026-09-01');
+    expect(addDays('2026-01-01', -1)).toBe('2025-12-31');
+    expect(addDays('2028-02-28', 1)).toBe('2028-02-29');
+  });
+
+  it('counts whole days between dates, signed', () => {
+    expect(daysBetween('2026-01-01', '2026-01-31')).toBe(30);
+    expect(daysBetween('2026-01-31', '2026-01-01')).toBe(-30);
+    expect(daysBetween('2026-01-01', '2026-01-01')).toBe(0);
+  });
+
+  it('round-trips through the day number', () => {
+    for (const date of ['1970-01-01', '2026-08-04', '2100-02-28', '1999-12-31']) {
+      expect(fromDayNumber(toDayNumber(date))).toBe(date);
+    }
+  });
+
+  it('reports the weekday Monday-first', () => {
+    // 2026-08-03 is a Monday.
+    expect(weekdayOf('2026-08-03')).toBe(0);
+    expect(weekdayOf('2026-08-09')).toBe(6);
+  });
+});
+
+describe('month arithmetic on full dates', () => {
+  it('clamps rather than overflowing into the next month', () => {
+    expect(addMonthsToDate('2026-01-31', 1)).toBe('2026-02-28');
+    expect(addMonthsToDate('2028-01-31', 1)).toBe('2028-02-29');
+    expect(addMonthsToDate('2026-03-31', -1)).toBe('2026-02-28');
+    expect(addMonthsToDate('2026-01-15', 13)).toBe('2027-02-15');
+  });
+
+  it('clamps 29 February when the target year is not a leap year', () => {
+    expect(addYearsToDate('2028-02-29', 1)).toBe('2029-02-28');
+    expect(addYearsToDate('2028-02-29', 4)).toBe('2032-02-29');
+  });
+
+  it('counts only completed months', () => {
+    expect(monthsBetween('2026-01-15', '2026-04-15')).toBe(3);
+    expect(monthsBetween('2026-01-15', '2026-04-14')).toBe(2);
+    expect(monthsBetween('2026-04-15', '2026-01-15')).toBe(-3);
+  });
+
+  it('knows how long each month is', () => {
+    expect(daysInMonth(2026, 2)).toBe(28);
+    expect(daysInMonth(2028, 2)).toBe(29);
+    expect(daysInMonth(2026, 12)).toBe(31);
+  });
+
+  it('clamps when building a date from parts', () => {
+    expect(isoDate(2026, 2, 31)).toBe('2026-02-28');
+    expect(isoDate(2026, 2, 0)).toBe('2026-02-01');
+    expect(partsOf('2026-08-04')).toEqual({ year: 2026, month: 8, day: 4 });
   });
 });
