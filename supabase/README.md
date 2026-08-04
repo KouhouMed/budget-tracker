@@ -62,13 +62,32 @@ Enter the email and password you will sign in with, and tick *Auto Confirm User*
 
 ## 5. Get the keys
 
-**Project Settings** → **API**:
+**Project Settings** → **API**.
 
-- **Project URL** — looks like `https://abcdefghijklm.supabase.co`
-- **Project API keys** → **anon** / **public** — a long JWT
+**Project URL** — the *origin only*, like `https://abcdefghijklm.supabase.co`.
+The dashboard also shows a REST endpoint ending `/rest/v1/` right next to it —
+that is **not** the project URL. The client appends its own paths.
 
-Only ever copy the **anon** key. The **service_role** key bypasses row-level
-security; it must never be in a client bundle, a `VITE_*` variable, or a commit.
+**The key** — Supabase uses two naming schemes depending on your project's age:
+
+| Copy this | Never this |
+|---|---|
+| `sb_publishable_…` | `sb_secret_…` |
+| legacy **anon** JWT (`eyJ…`, `"role":"anon"`) | legacy **service_role** JWT |
+
+> **The dangerous key sits directly below the safe one in the dashboard.**
+> A secret or `service_role` key bypasses every row-level-security policy and
+> grants full read/write access to your database. It must never be in a
+> browser, a `VITE_*` variable, or a commit. `supabase-js` refuses to run with
+> one and reports *"Forbidden use of secret API key in browser"*.
+>
+> If you have already pasted one anywhere, treat it as compromised: **revoke it**
+> under **Project Settings → API Keys** before doing anything else. Rotating is
+> free; assuming it was never read is not.
+
+The app checks this for you: if the wrong key is configured, Settings → Sync
+names the problem and refuses to create a client, rather than failing later
+with an opaque network error.
 
 ## 6. Fill in `.env.local`
 
@@ -80,8 +99,12 @@ cp .env.example .env.local
 
 ```dotenv
 VITE_SUPABASE_URL=https://abcdefghijklm.supabase.co
-VITE_SUPABASE_ANON_KEY=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
+VITE_SUPABASE_ANON_KEY=sb_publishable_xxxxxxxxxxxxxxxxxxxxxx
 ```
+
+The variable is still named `..._ANON_KEY` for continuity; a publishable key is
+what belongs in it. No trailing `/rest/v1/` on the URL — the app strips one if
+you leave it, but the dashboard makes that easy to copy by mistake.
 
 `.env.local` is gitignored. Restart `npm run dev` — Vite only reads env files at
 startup.
@@ -138,6 +161,12 @@ from Settings → Sync; push stamps `user_id` from the live session.
 The balance trigger did its job and rejected a bad write. The client should
 never produce one; if you see this, the transaction in the message is worth
 inspecting in Settings → Data health.
+
+**"Forbidden use of secret API key in browser"**
+You pasted a `sb_secret_…` or `service_role` key. Revoke it in **Project
+Settings → API Keys** — it grants unrestricted access to your database and has
+now been written to disk — then use the publishable key instead. Settings →
+Sync names this specific mistake and links the fix.
 
 **Nothing syncs and Settings says "not configured"**
 `.env.local` is missing, misspelled, or the dev server was not restarted. The

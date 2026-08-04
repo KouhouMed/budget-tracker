@@ -16,11 +16,101 @@ export interface SupabaseConfig {
   anonKey: string;
 }
 
+/**
+ * A misconfiguration we can name precisely, so the user is told what to change
+ * instead of being handed whatever error the network layer happened to raise.
+ */
+export interface ConfigProblem {
+  code: 'secret-key' | 'service-role-key' | 'unknown-key' | 'url-invalid';
+  message: string;
+}
+
+export type KeyKind =
+  | 'publishable'
+  | 'secret'
+  | 'legacy-anon'
+  | 'legacy-service-role'
+  | 'unknown';
+
+/**
+ * Which kind of API key this is.
+ *
+ * Supabase now issues `sb_publishable_…` / `sb_secret_…`; older projects have
+ * JWTs carrying a `role` claim. Both naming schemes are in the wild, and the
+ * dashboard shows the dangerous key immediately below the safe one, so getting
+ * this wrong is easy and the consequence is total: a secret key bypasses every
+ * row-level-security policy.
+ */
+export function classifyKey(key: string): KeyKind {
+  if (key.startsWith('sb_publishable_')) return 'publishable';
+  if (key.startsWith('sb_secret_')) return 'secret';
+  if (key.startsWith('eyJ')) {
+    try {
+      const payload = key.split('.')[1];
+      if (!payload) return 'unknown';
+      const json = atob(payload.replace(/-/g, '+').replace(/_/g, '/'));
+      const role = (JSON.parse(json) as { role?: string }).role;
+      if (role === 'service_role') return 'legacy-service-role';
+      if (role === 'anon') return 'legacy-anon';
+    } catch {
+      return 'unknown';
+    }
+  }
+  return 'unknown';
+}
+
+/**
+ * Supabase's project URL is an origin. The dashboard also displays a REST
+ * endpoint (`…/rest/v1/`) right next to it, and supabase-js appends its own
+ * paths — so a pasted endpoint yields requests to `/rest/v1/rest/v1/…`.
+ * Correct it rather than failing: the intent is unambiguous.
+ */
+export function normalizeUrl(raw: string): string {
+  let url = raw.trim().replace(/\/+$/, '');
+  url = url.replace(/\/(rest|auth|realtime|storage)\/v1$/, '');
+  return url;
+}
+
+let problem: ConfigProblem | null = null;
+
 function readEnv(): SupabaseConfig | null {
+  problem = null;
   const env = import.meta.env as Record<string, string | undefined>;
-  const url = env['VITE_SUPABASE_URL']?.trim();
+  const rawUrl = env['VITE_SUPABASE_URL']?.trim();
   const anonKey = env['VITE_SUPABASE_ANON_KEY']?.trim();
-  if (!url || !anonKey) return null;
+  if (!rawUrl || !anonKey) return null;
+
+  const url = normalizeUrl(rawUrl);
+  try {
+    new URL(url);
+  } catch {
+    problem = {
+      code: 'url-invalid',
+      message: `VITE_SUPABASE_URL is not a valid URL. It should look like https://your-ref.supabase.co — no path, no trailing /rest/v1/.`,
+    };
+    return null;
+  }
+
+  const kind = classifyKey(anonKey);
+  if (kind === 'secret' || kind === 'legacy-service-role') {
+    problem = {
+      code: kind === 'secret' ? 'secret-key' : 'service-role-key',
+      message:
+        `VITE_SUPABASE_ANON_KEY holds a ${kind === 'secret' ? 'secret' : 'service_role'} key. ` +
+        'That key bypasses row-level security and grants full access to your database — it must never reach a browser. ' +
+        'Revoke it in the Supabase dashboard, then use the publishable key (sb_publishable_…) instead.',
+    };
+    return null;
+  }
+  if (kind === 'unknown') {
+    problem = {
+      code: 'unknown-key',
+      message:
+        'VITE_SUPABASE_ANON_KEY is not in a recognised format. Expected a publishable key (sb_publishable_…) or a legacy anon JWT (eyJ…).',
+    };
+    return null;
+  }
+
   return { url, anonKey };
 }
 
@@ -43,9 +133,20 @@ export function isSyncConfigured(): boolean {
   return getSupabase() !== null;
 }
 
+/**
+ * Why sync is off, when it is off for a reason worth naming. `null` means
+ * either sync is working or the env vars are simply absent, which is a valid
+ * offline-only setup rather than a mistake.
+ */
+export function getConfigProblem(): ConfigProblem | null {
+  getSupabase();
+  return problem;
+}
+
 /** Test hook — forget the memoised client. */
 export function resetSupabase(): void {
   cached = undefined;
+  problem = null;
 }
 
 export class SupabaseTransport implements SyncTransport {

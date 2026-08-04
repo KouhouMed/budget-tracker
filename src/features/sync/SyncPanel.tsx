@@ -7,7 +7,7 @@
 
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { RefreshCw } from 'lucide-react';
-import { isSyncConfigured } from '@/sync/supabase';
+import { getConfigProblem, isSyncConfigured } from '@/sync/supabase';
 import { getSyncEngine } from '@/sync/engine';
 import { signInWithPassword, signOut, signUpWithPassword } from '@/sync/auth';
 import { useSyncStore } from '@/sync/store';
@@ -33,6 +33,7 @@ const STATUS_LABEL = {
 
 export function SyncPanel() {
   const configured = isSyncConfigured();
+  const configProblem = getConfigProblem();
   const toast = useToast();
 
   const status = useSyncStore((s) => s.status);
@@ -130,7 +131,35 @@ export function SyncPanel() {
           </div>
         ) : null}
 
-        {!configured ? (
+        {configProblem ? (
+          <div className="rounded-[var(--radius-card)] border border-negative bg-negative-soft px-4 py-3 text-sm">
+            <p className="font-medium text-negative">
+              {configProblem.code === 'secret-key' || configProblem.code === 'service-role-key'
+                ? 'Wrong key — revoke it now'
+                : 'Sync is misconfigured'}
+            </p>
+            <p className="mt-1 break-words text-negative">{configProblem.message}</p>
+            {configProblem.code === 'secret-key' || configProblem.code === 'service-role-key' ? (
+              <ol className="mt-2 list-decimal space-y-1 pl-5 text-negative">
+                <li>
+                  Supabase dashboard → <strong>Project Settings → API Keys</strong> → revoke the
+                  secret key you pasted. Anyone holding it can read and write your whole database.
+                </li>
+                <li>
+                  Copy the <strong>publishable</strong> key instead — it starts{' '}
+                  <code className="rounded bg-surface px-1 py-0.5 text-xs">sb_publishable_</code>.
+                </li>
+                <li>
+                  Put it in{' '}
+                  <code className="rounded bg-surface px-1 py-0.5 text-xs">.env.local</code> and
+                  restart the dev server.
+                </li>
+              </ol>
+            ) : null}
+          </div>
+        ) : null}
+
+        {!configured && !configProblem ? (
           <div className="rounded-[var(--radius-card)] border border-border bg-surface-2 px-4 py-3 text-sm">
             <p className="font-medium text-text">Sync is not configured</p>
             <p className="mt-1 text-muted">
