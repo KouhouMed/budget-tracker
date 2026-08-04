@@ -45,7 +45,15 @@ export function Settings() {
       />
 
       <div className="space-y-6">
-        <ImportPanel />
+        {/*
+          The importer applies rules, and the rules live in the planning tables,
+          so both panels share one provider rather than loading the same tables
+          twice on the same screen.
+        */}
+        <PlanningProvider>
+          <ImportPanel />
+        </PlanningProvider>
+
         <BackupPanel />
         <SyncPanel />
 
