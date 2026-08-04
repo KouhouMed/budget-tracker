@@ -20,6 +20,8 @@ export const PREF_KEYS = {
   dashboardRange: 'dashboard.range',
   reportFxMode: 'reports.fxMode',
   savedViews: 'filters.savedViews',
+  /** ISO timestamp of the last full-ledger backup, or null if never. */
+  lastBackupAt: 'backup.lastExportedAt',
 } as const;
 
 /**
