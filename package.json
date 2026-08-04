@@ -20,12 +20,14 @@
     "@radix-ui/react-slot": "^1.1.2",
     "@radix-ui/react-toast": "^1.2.6",
     "@supabase/supabase-js": "^2.49.1",
+    "@tanstack/react-virtual": "^3.14.9",
     "dexie": "^4.0.11",
     "dexie-react-hooks": "^1.1.7",
     "lucide-react": "^0.475.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "react-router": "^7.1.5",
+    "recharts": "^3.10.1",
     "zustand": "^5.0.3"
   },
   "devDependencies": {

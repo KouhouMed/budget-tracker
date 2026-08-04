@@ -1,10 +1,22 @@
+import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { NavLink, Outlet } from 'react-router';
-import { Moon, Sun, Monitor, Coins } from 'lucide-react';
+import { Loader2, Moon, Sun, Monitor, Coins, Search } from 'lucide-react';
 import { cn } from '../cn';
 import { useTheme, type Theme } from '../theme';
 import { useSyncCounters } from '@/sync/useSyncCounters';
 import { NAV_ITEMS } from './nav';
 import { SyncIndicator } from './SyncIndicator';
+
+/**
+ * The palette pulls in the transaction editor (it opens one when you pick a
+ * result), which pulls in the pickers and the entry maths. Loading all of that
+ * to render a layout nobody has pressed Cmd-K in yet is what puts it in the
+ * first-paint bundle; loading it on first open costs a few hundred milliseconds
+ * once, off the critical path.
+ */
+const CommandPalette = lazy(() =>
+  import('@/features/search/CommandPalette').then((m) => ({ default: m.CommandPalette })),
+);
 
 const THEME_CYCLE: Theme[] = ['light', 'dark', 'system'];
 const THEME_ICONS = { light: Sun, dark: Moon, system: Monitor } as const;
@@ -31,6 +43,25 @@ function ThemeToggle({ className }: { className?: string }) {
   );
 }
 
+function SearchTrigger({ onOpen }: { onOpen(): void }) {
+  return (
+    <button
+      type="button"
+      onClick={onOpen}
+      className={cn(
+        'flex w-full items-center gap-2 rounded-[var(--radius-card)] border border-border',
+        'bg-surface-2/60 px-3 py-1.5 text-sm text-faint transition-colors',
+        'hover:border-border-strong hover:text-muted',
+        'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent',
+      )}
+    >
+      <Search className="size-3.5 shrink-0" aria-hidden />
+      <span className="flex-1 text-left">Search…</span>
+      <kbd className="rounded border border-border px-1 py-0.5 text-[0.625rem]">⌘K</kbd>
+    </button>
+  );
+}
+
 /**
  * Sidebar on desktop, bottom bar on mobile.
  *
@@ -41,6 +72,30 @@ export function AppLayout() {
   // Keeps "pending" honest even when nothing has triggered a sync.
   useSyncCounters();
 
+  // The shortcut lives here rather than inside the palette, so the palette's
+  // chunk is not needed to know that Cmd-K was pressed.
+  const [searchOpen, setSearchOpen] = useState(false);
+  const openSearch = useCallback(() => setSearchOpen(true), []);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent): void => {
+      const key = event.key.toLowerCase();
+      const typing =
+        event.target instanceof HTMLElement &&
+        (event.target.tagName === 'INPUT' ||
+          event.target.tagName === 'TEXTAREA' ||
+          event.target.tagName === 'SELECT' ||
+          event.target.isContentEditable);
+
+      if ((key === 'k' && (event.metaKey || event.ctrlKey)) || (key === '/' && !typing)) {
+        event.preventDefault();
+        setSearchOpen(true);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
   return (
     <div className="flex min-h-dvh flex-col md:flex-row">
       {/* ---------------------------------------------------- desktop sidebar */}
@@ -50,6 +105,10 @@ export function AppLayout() {
             <Coins className="size-4" />
           </span>
           <span className="text-sm font-semibold tracking-tight">Budget Tracker</span>
+        </div>
+
+        <div className="px-3 pb-3">
+          <SearchTrigger onOpen={openSearch} />
         </div>
 
         <nav className="flex-1 space-y-0.5 px-3" aria-label="Main">
@@ -86,6 +145,14 @@ export function AppLayout() {
           <span className="text-sm font-semibold tracking-tight">Budget Tracker</span>
         </div>
         <div className="flex items-center gap-1">
+          <button
+            type="button"
+            aria-label="Search"
+            onClick={openSearch}
+            className="inline-flex size-8 items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-2 hover:text-text"
+          >
+            <Search className="size-4" />
+          </button>
           <SyncIndicator />
           <ThemeToggle />
         </div>
@@ -95,9 +162,23 @@ export function AppLayout() {
       <main className="min-w-0 flex-1">
         {/* Bottom padding clears the mobile nav bar. */}
         <div className="mx-auto w-full max-w-6xl px-4 py-6 pb-24 md:px-8 md:py-10 md:pb-10">
-          <Outlet />
+          <Suspense
+            fallback={
+              <div className="flex min-h-64 items-center justify-center">
+                <Loader2 className="size-5 animate-spin text-muted" aria-label="Loading" />
+              </div>
+            }
+          >
+            <Outlet />
+          </Suspense>
         </div>
       </main>
+
+      {searchOpen ? (
+        <Suspense fallback={null}>
+          <CommandPalette open onOpenChange={setSearchOpen} />
+        </Suspense>
+      ) : null}
 
       {/* ------------------------------------------------- mobile bottom nav */}
       <nav

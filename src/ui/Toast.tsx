@@ -12,12 +12,25 @@ import { cn } from './cn';
 
 export type ToastTone = 'info' | 'success' | 'warning' | 'error';
 
+export interface ToastAction {
+  label: string;
+  onClick(): void;
+  /** Screen-reader text for the alternate, non-toast route to the same action. */
+  altText?: string;
+}
+
 export interface ToastOptions {
   title: ReactNode;
   description?: ReactNode;
   tone?: ToastTone;
   /** Milliseconds. Errors default to staying until dismissed. */
   duration?: number;
+  /**
+   * A single follow-up action — in practice always "Undo". Destructive
+   * operations are cheap to offer back because deletes are soft: undoing one is
+   * a re-save, not a resurrection.
+   */
+  action?: ToastAction;
 }
 
 interface ToastRecord extends ToastOptions {
@@ -28,6 +41,8 @@ interface ToastApi {
   toast(options: ToastOptions): void;
   success(title: ReactNode, description?: ReactNode): void;
   error(title: ReactNode, description?: ReactNode): void;
+  /** Confirm a destructive action and offer it back, for as long as it is offered. */
+  undoable(title: ReactNode, description: ReactNode, undo: () => void): void;
 }
 
 const ToastContext = createContext<ToastApi | null>(null);
@@ -65,6 +80,15 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       // An error the user did not see is an error that will be reported twice,
       // so errors stay until dismissed.
       error: (title, description) => toast({ title, description, tone: 'error', duration: Infinity }),
+      undoable: (title, description, undo) =>
+        toast({
+          title,
+          description,
+          tone: 'success',
+          // Long enough to read the sentence and reach for the button.
+          duration: 10_000,
+          action: { label: 'Undo', onClick: undo, altText: 'Undo the last change' },
+        }),
     };
   }, []);
 
@@ -101,6 +125,24 @@ export function ToastProvider({ children }: { children: ReactNode }) {
                   </RadixToast.Description>
                 ) : null}
               </div>
+
+              {t.action ? (
+                <RadixToast.Action
+                  asChild
+                  altText={t.action.altText ?? t.action.label}
+                  onClick={t.action.onClick}
+                >
+                  <button
+                    type="button"
+                    className={cn(
+                      'shrink-0 rounded-md border border-border-strong px-2.5 py-1',
+                      'text-xs font-medium text-text transition-colors hover:bg-surface-2',
+                    )}
+                  >
+                    {t.action.label}
+                  </button>
+                </RadixToast.Action>
+              ) : null}
 
               <RadixToast.Close
                 aria-label="Dismiss"
