@@ -36,6 +36,16 @@ import {
 import { useReports } from './ReportContext';
 import { DrillDownPanel } from './DrillDown';
 import { downloadNodeAsPng, downloadText } from './download';
+import {
+  accountsTable,
+  describeExport,
+  downloadWorkbook,
+  printReport,
+  splitsTable,
+  transactionsTable,
+  withProvenance,
+  type LedgerExportInput,
+} from './exports';
 
 export interface ReportShellProps {
   title: string;
@@ -78,8 +88,36 @@ export function ReportShell({
     return [...set].sort();
   }, [ledger.transactions]);
 
-  const exportAs = (kind: 'csv' | 'json' | 'png'): void => {
+  /** Everything an export needs to state where its numbers came from. */
+  const provenance = useMemo(
+    () =>
+      describeExport({
+        title,
+        asOf: state.asOf,
+        fxMode: FX_MODE_LABELS[state.fxMode],
+        chips: state.chips,
+        matched: state.rows.length,
+        total: state.allRows.length,
+      }),
+    [title, state.asOf, state.fxMode, state.chips, state.rows.length, state.allRows.length],
+  );
+
+  const ledgerInput = (): LedgerExportInput => ({
+    rows: state.rows,
+    accounts: ledger.accounts,
+    unit: state.unit,
+    amountOf: state.amountOf,
+  });
+
+  const exportAs = (
+    kind: 'csv' | 'json' | 'png' | 'xlsx' | 'print' | 'transactions' | 'splits' | 'accounts',
+  ): void => {
     try {
+      if (kind === 'print') {
+        printReport(title, provenance[1] ?? '');
+        return;
+      }
+
       if (kind === 'png') {
         if (!captureRef) throw new Error('nothing on screen to capture yet');
         void downloadNodeAsPng(captureRef, exportFileName(title, 'png', state.asOf)).catch(
@@ -89,13 +127,54 @@ export function ReportShell({
         );
         return;
       }
+
+      if (kind === 'transactions' || kind === 'splits' || kind === 'accounts') {
+        const input = ledgerInput();
+        const table =
+          kind === 'transactions'
+            ? transactionsTable(input)
+            : kind === 'splits'
+              ? splitsTable(input)
+              : accountsTable(input);
+        downloadText(
+          withProvenance(toCsv(table), provenance),
+          exportFileName(table.name, 'csv', state.asOf),
+          'text/csv',
+        );
+        return;
+      }
+
+      if (kind === 'xlsx') {
+        const input = ledgerInput();
+        const tables = [transactionsTable(input), accountsTable(input)];
+        if (buildExport) tables.push(buildExport());
+        void downloadWorkbook(
+          exportFileName(title, 'xlsx', state.asOf),
+          provenance,
+          tables,
+        ).catch((err: unknown) => {
+          toast.error('Could not build the workbook', err instanceof Error ? err.message : String(err));
+        });
+        return;
+      }
+
       if (!buildExport) throw new Error('this report has no tabular form');
       const table = buildExport();
       if (kind === 'csv') {
-        downloadText(toCsv(table), exportFileName(title, 'csv', state.asOf), 'text/csv');
+        downloadText(
+          withProvenance(toCsv(table), provenance),
+          exportFileName(title, 'csv', state.asOf),
+          'text/csv',
+        );
       } else {
         downloadText(
-          toJson({ report: title, asOf: state.asOf, currency: state.fxMode, table }),
+          toJson({
+            report: title,
+            asOf: state.asOf,
+            currency: state.fxMode,
+            filter: provenance,
+            table,
+          }),
           exportFileName(title, 'json', state.asOf),
           'application/json',
         );
@@ -132,15 +211,21 @@ export function ReportShell({
               </Button>
             </MenuTrigger>
             <MenuContent>
-              <MenuLabel>Export this report</MenuLabel>
+              <MenuLabel>This report</MenuLabel>
               <MenuItem disabled={!buildExport} onSelect={() => exportAs('csv')}>
                 CSV
               </MenuItem>
               <MenuItem disabled={!buildExport} onSelect={() => exportAs('json')}>
                 JSON
               </MenuItem>
-              <MenuSeparator />
               <MenuItem onSelect={() => exportAs('png')}>PNG image</MenuItem>
+              <MenuItem onSelect={() => exportAs('print')}>Print / save as PDF</MenuItem>
+              <MenuSeparator />
+              <MenuLabel>The filtered ledger</MenuLabel>
+              <MenuItem onSelect={() => exportAs('transactions')}>Transactions (CSV)</MenuItem>
+              <MenuItem onSelect={() => exportAs('splits')}>Splits (CSV)</MenuItem>
+              <MenuItem onSelect={() => exportAs('accounts')}>Accounts (CSV)</MenuItem>
+              <MenuItem onSelect={() => exportAs('xlsx')}>Workbook (XLSX)</MenuItem>
             </MenuContent>
           </Menu>
         </div>
@@ -179,7 +264,25 @@ export function ReportShell({
         </Warning>
       ) : null}
 
-      <div ref={setCaptureRef} className="space-y-4 rounded-[var(--radius-card)]">
+      {/*
+        The printed page needs a title and the filter that produced it — on
+        screen both are already in the header and the chips above, and neither
+        survives `@media print`, which hides the app chrome.
+      */}
+      <div className="print-only">
+        <h1>{title}</h1>
+        <ul>
+          {provenance.map((line) => (
+            <li key={line}>{line}</li>
+          ))}
+        </ul>
+      </div>
+
+      <div
+        ref={setCaptureRef}
+        data-print-region=""
+        className="space-y-4 rounded-[var(--radius-card)]"
+      >
         {children}
       </div>
 

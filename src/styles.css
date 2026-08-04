@@ -193,3 +193,124 @@
     transition-duration: 0.01ms !important;
   }
 }
+
+/* ---------------------------------------------------------------------------
+   Print
+   ---------------------------------------------------------------------------
+   "Export this report as a PDF" is the browser's own print pipeline plus this
+   stylesheet. A PDF library would be 300 kB, would need its own layout engine
+   for tables and SVG charts that are already laid out on screen, and would
+   still not match what the user is looking at. This does.
+
+   Three things it has to get right: the app chrome must not print, the palette
+   must be light regardless of the on-screen theme (a dark page is unreadable
+   on paper and empties a toner cartridge), and tables must break across pages
+   without losing their header or splitting a row down the middle.
+*/
+
+/* Shown only on paper — the report title and the filter that produced it,
+   which live in the app chrome on screen and would otherwise be lost. */
+.print-only {
+  display: none;
+}
+
+@media print {
+  /* Force the light tokens. `.dark` is a class on <html>, so overriding the
+     variables here beats it without touching the theme provider. */
+  :root,
+  .dark {
+    --bt-bg: #ffffff;
+    --bt-surface: #ffffff;
+    --bt-surface-2: #ffffff;
+    --bt-border: #d4d4d8;
+    --bt-border-strong: #a1a1aa;
+    --bt-text: #18181b;
+    --bt-muted: #52525b;
+    --bt-faint: #71717a;
+    --bt-accent: #1d4ed8;
+    --bt-accent-soft: #eff6ff;
+    --bt-grid: #e4e4e7;
+    --bt-axis: #a1a1aa;
+    --bt-shadow: none;
+  }
+
+  @page {
+    margin: 14mm 12mm;
+  }
+
+  html,
+  body {
+    background: #ffffff !important;
+    padding-bottom: 0;
+  }
+
+  /* Navigation, the filter bar, the export menu, the drill-down sheet: all of
+     it is interaction, and none of it means anything on paper. */
+  aside,
+  header.sticky,
+  nav,
+  [data-print-hide],
+  [role='dialog'],
+  [role='toolbar'],
+  button {
+    display: none !important;
+  }
+
+  main > div {
+    max-width: none;
+    padding: 0;
+  }
+
+  .print-only {
+    display: block;
+    margin-bottom: 8mm;
+    border-bottom: 1px solid #d4d4d8;
+    padding-bottom: 4mm;
+  }
+  .print-only h1 {
+    font-size: 16pt;
+    font-weight: 600;
+  }
+  .print-only ul {
+    margin-top: 2mm;
+    font-size: 8pt;
+    color: #52525b;
+  }
+
+  /* A report is wider than a phone and narrower than a page; let it use the
+     page, and let the tables that scroll on screen simply be tall on paper. */
+  [data-print-region] {
+    overflow: visible !important;
+  }
+  [data-print-region] * {
+    overflow: visible !important;
+    max-height: none !important;
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 8.5pt;
+  }
+  thead {
+    display: table-header-group;
+  }
+  tr,
+  img,
+  svg {
+    break-inside: avoid;
+  }
+  h2,
+  h3 {
+    break-after: avoid;
+  }
+
+  /* Recharts draws to SVG, which prints; it just needs to be told it may. */
+  svg {
+    max-width: 100%;
+  }
+
+  a[href]::after {
+    content: '';
+  }
+}

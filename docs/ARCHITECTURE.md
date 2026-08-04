@@ -14,6 +14,8 @@ Android and laptop, works fully offline, syncs through Supabase.
 | Money | Integer minor units, never floats | Exact; mirrors GnuCash `value`/`quantity` pair |
 | Styling | Tailwind v4 + Radix primitives | Modern, themeable, light/dark |
 | Charts | Recharts + custom SVG | Covers every report type needed |
+| XLSX export | Hand-written writer, no dependency | An `.xlsx` is a ZIP of four XML files, and ZIP's *stored* method removes the only hard part (DEFLATE). SheetJS is ~500 kB, ExcelJS ~900 kB, `write-excel-file` ~40 kB — all heavier than ~200 lines with no supply chain. Cost is file size (uncompressed), which is noise for a ledger. Lazy-loaded either way. |
+| PDF export | The browser's print pipeline + a print stylesheet | A PDF library would need its own layout engine for tables and SVG charts already laid out on screen, and still would not match what the user sees. `window.print()` does. |
 
 ### Ledger scope
 
