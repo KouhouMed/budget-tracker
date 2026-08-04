@@ -12,4 +12,6 @@ export * from './rows';
 export * from './position';
 export * from './flow';
 export * from './accounting';
+export * from './recurring';
+export * from './forecast';
 export * from './export';

@@ -15,6 +15,7 @@ import { Link, useParams } from 'react-router';
 import { Loader2 } from 'lucide-react';
 
 import { useLedger } from '@/features/ledger/LedgerContext';
+import { PlanningProvider } from '@/features/planning/PlanningContext';
 import { ReportProvider } from '@/features/reports/ReportContext';
 import {
   DEFAULT_REPORT,
@@ -87,11 +88,28 @@ const AccountingReports = {
   ),
 };
 
+/**
+ * The two planning reports need the planning tables (schedules, and the
+ * balances a forecast starts from), so they are the only reports wrapped in a
+ * second provider — and it is loaded with them rather than on every route.
+ */
+const PlanningReports = {
+  recurring: lazy(() =>
+    import('@/features/reports/PlanningReports').then((m) => ({ default: m.RecurringSpendReport })),
+  ),
+  forecast: lazy(() =>
+    import('@/features/reports/PlanningReports').then((m) => ({ default: m.ForecastReport })),
+  ),
+};
+
 const COMPONENTS: Record<string, React.ComponentType> = {
   ...PositionReports,
   ...FlowReports,
   ...AccountingReports,
+  ...PlanningReports,
 };
+
+const NEEDS_PLANNING = new Set(Object.keys(PlanningReports));
 
 export function Reports() {
   const { slug } = useParams();
@@ -200,7 +218,13 @@ export function Reports() {
                   </div>
                 }
               >
-                <Component />
+                {active && NEEDS_PLANNING.has(active.slug) ? (
+                  <PlanningProvider>
+                    <Component />
+                  </PlanningProvider>
+                ) : (
+                  <Component />
+                )}
               </Suspense>
             ) : (
               <EmptyState

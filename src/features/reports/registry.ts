@@ -8,6 +8,7 @@
 import type { LucideIcon } from 'lucide-react';
 import {
   ArrowLeftRight,
+  CalendarClock,
   BookOpen,
   Coins,
   GitCompareArrows,
@@ -15,6 +16,7 @@ import {
   LineChart,
   PieChart,
   PiggyBank,
+  Repeat,
   Scale,
   ScrollText,
   Sigma,
@@ -24,7 +26,7 @@ import {
   Wallet,
 } from 'lucide-react';
 
-export type ReportGroup = 'position' | 'flow' | 'accounting';
+export type ReportGroup = 'position' | 'flow' | 'accounting' | 'planning';
 
 export interface ReportMeta {
   slug: string;
@@ -49,6 +51,11 @@ export const REPORT_GROUPS: Array<{ key: ReportGroup; label: string; description
     key: 'accounting',
     label: 'Accounting',
     description: 'The reports that have to be right for the rest to be trusted.',
+  },
+  {
+    key: 'planning',
+    label: 'Planning',
+    description: 'What has not happened yet, and how sure that is.',
   },
 ];
 
@@ -164,6 +171,20 @@ export const REPORTS: ReportMeta[] = [
     blurb: 'What is unreconciled, and for how long.',
     group: 'accounting',
     icon: LayoutList,
+  },
+  {
+    slug: 'recurring',
+    title: 'Recurring spend',
+    blurb: 'The subscriptions it is easy to forget you pay.',
+    group: 'planning',
+    icon: Repeat,
+  },
+  {
+    slug: 'forecast',
+    title: 'Forecast',
+    blurb: 'Scheduled, plus what the averages say — with a band.',
+    group: 'planning',
+    icon: CalendarClock,
   },
 ];
 
