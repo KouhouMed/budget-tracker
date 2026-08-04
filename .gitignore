@@ -6,6 +6,10 @@ dev-dist
 .env.local
 .env.*.local
 *.local
+# anything else hanging off .env — .env.local.bak and friends slip past the
+# patterns above. .env.example is the one file here meant to be committed.
+.env.*
+!.env.example
 
 # editor / os
 .DS_Store
