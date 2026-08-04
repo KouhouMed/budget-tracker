@@ -225,6 +225,80 @@ export function tryConvert(
 }
 
 /**
+ * Convert several amounts of one commodity at one rate, rounding **once**.
+ *
+ * Rounding does not distribute over addition. Converting 233 MAD splits to the
+ * cent and adding the results gives €475.83; converting their €5,063.50 total
+ * once gives €475.89. Any two screens that pick different granularities will
+ * therefore disagree about the same holding, which is why conversion granularity
+ * is a decision the domain makes rather than one each report makes by accident.
+ *
+ * The results here:
+ *
+ * 1. sum to exactly `convert(Σ amounts)` — one rounding, at the end; and
+ * 2. sit within one minor unit of each amount's own exact converted value.
+ *
+ * Each amount takes the floor of its exact conversion, and the units left over —
+ * always fewer than there are amounts — go to the largest fractional parts
+ * (largest-remainder apportionment, ties broken by index so the answer does not
+ * depend on the order the ledger happened to arrive in). Negative amounts are
+ * handled by flooring towards minus infinity, so a mixed set of debits and
+ * credits still adds up.
+ */
+export function convertMany(
+  amounts: readonly Minor[],
+  from: CommodityUnit,
+  to: CommodityUnit,
+  rate: Rational,
+): Minor[] {
+  // converted = amount / from.fraction × rate × to.fraction, exactly.
+  const num = rate.num * BigInt(to.fraction);
+  const denom = rate.denom * BigInt(from.fraction);
+  if (denom === 0n) throw new R.RationalError('conversion denominator must not be zero');
+
+  const floors = new Array<bigint>(amounts.length);
+  const remainders = new Array<bigint>(amounts.length);
+  let total = 0n;
+  let floorSum = 0n;
+
+  for (let i = 0; i < amounts.length; i++) {
+    const amount = BigInt(amounts[i] as Minor);
+    const scaled = amount * num;
+    const whole = floorDiv(scaled, denom);
+    floors[i] = whole;
+    remainders[i] = scaled - whole * denom;
+    floorSum += whole;
+    total += amount;
+  }
+
+  const target = R.toMinorRounded(R.multiply(R.make(total, BigInt(from.fraction)), rate), to.fraction);
+  // `target - floorSum` lands in [0, amounts.length]: every exact value sits in
+  // [floor, floor + 1), so their sum sits in [floorSum, floorSum + length).
+  let spare = target - Number(floorSum);
+
+  const order = amounts.map((_, i) => i);
+  order.sort((a, b) => {
+    const ra = remainders[a] as bigint;
+    const rb = remainders[b] as bigint;
+    return ra === rb ? a - b : ra > rb ? -1 : 1;
+  });
+
+  const out = floors.map((whole) => Number(whole));
+  for (const index of order) {
+    if (spare <= 0) break;
+    out[index] = (out[index] as number) + 1;
+    spare -= 1;
+  }
+  return out;
+}
+
+/** Integer division rounding towards minus infinity. `b` must be positive. */
+function floorDiv(a: bigint, b: bigint): bigint {
+  const q = a / b;
+  return a % b !== 0n && a < 0n ? q - 1n : q;
+}
+
+/**
  * The rate a cross-currency split actually used, derived from the stored
  * value/quantity pair. This is why both amounts are stored: historical FX is
  * never recomputed.

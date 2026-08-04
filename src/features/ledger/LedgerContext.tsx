@@ -23,7 +23,13 @@ import { db } from '@/db/db';
 import { buildTree, fullNameIndex, indexById, type AccountNode } from '@/domain/accounts';
 import { today } from '@/domain/dates';
 import { BASE_CURRENCY, type PriceLike } from '@/domain/fx';
-import { ownBalances, rollUpBalances, type AccountBalance } from '@/domain/ledger';
+import {
+  baseBalances,
+  ownBalances,
+  rollUpBalances,
+  type AccountBalance,
+  type BaseBalances,
+} from '@/domain/ledger';
 import type {
   Account,
   Commodity,
@@ -78,6 +84,13 @@ export interface LedgerSnapshot {
   own: Map<string, Minor>;
   /** Account id → own balance plus every descendant, per commodity. */
   balances: Map<string, AccountBalance>;
+  /**
+   * The same balances restated in the base currency at today's rate, converted
+   * once per account. Every screen that shows a base-currency figure reads it
+   * from here, which is what makes the account tree, the balance sheet and the
+   * dashboard agree to the cent instead of to within a rounding error.
+   */
+  base_balances: BaseBalances;
 
   /** Date used for "current rate" conversions. */
   asOf: IsoDate;
@@ -187,6 +200,13 @@ export function LedgerProvider({ children }: { children: ReactNode }) {
   const own = useMemo(() => ownBalances(splits), [splits]);
   const balances = useMemo(() => rollUpBalances(accounts, own), [accounts, own]);
 
+  const asOf = useMemo(() => today(), []);
+
+  const base_balances = useMemo(
+    () => baseBalances(accounts, own, base, units, asOf, prices),
+    [accounts, own, base, units, asOf, prices],
+  );
+
   const ready =
     accountRows !== undefined &&
     commodityRows !== undefined &&
@@ -194,8 +214,6 @@ export function LedgerProvider({ children }: { children: ReactNode }) {
     payeeRows !== undefined &&
     transactionRows !== undefined &&
     splitRows !== undefined;
-
-  const asOf = useMemo(() => today(), []);
 
   const value = useMemo<LedgerSnapshot>(
     () => ({
@@ -218,6 +236,7 @@ export function LedgerProvider({ children }: { children: ReactNode }) {
       payeeById,
       own,
       balances,
+      base_balances,
       asOf,
     }),
     [
@@ -240,6 +259,7 @@ export function LedgerProvider({ children }: { children: ReactNode }) {
       payeeById,
       own,
       balances,
+      base_balances,
       asOf,
     ],
   );

@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
+  baseBalances,
   ownBalances,
   rollUpBalances,
   convertTotals,
@@ -224,5 +225,60 @@ describe('subtreeSet', () => {
       'food',
       'groceries',
     ]);
+  });
+});
+
+describe('baseBalances', () => {
+  const accounts = [
+    account('assets', null),
+    account('bank', 'assets'),
+    account('cash-mad', 'assets', 'MAD'),
+    account('wallet-mad', 'cash-mad', 'MAD'),
+  ];
+
+  it('converts each account once and adds the converted amounts up the tree', () => {
+    const own = new Map([
+      ['bank', 100_000],
+      ['cash-mad', 506_350],
+      ['wallet-mad', 1_000],
+    ]);
+    const base = baseBalances(accounts, own, EUR, UNITS, '2026-06-01', PRICES);
+
+    // 5063.50 MAD ÷ 10.75 = 471.02 (rounded once), 10.00 MAD = 0.93.
+    expect(base.own.get('cash-mad')).toBe(47_102);
+    expect(base.own.get('wallet-mad')).toBe(93);
+    expect(base.own.get('bank')).toBe(100_000);
+
+    // A parent is the exact sum of its children — no second rounding.
+    expect(base.subtree.get('cash-mad')).toBe(47_102 + 93);
+    expect(base.subtree.get('assets')).toBe(100_000 + 47_102 + 93);
+  });
+
+  it('agrees with converting each account separately, which convertTotals does not', () => {
+    const own = new Map([
+      ['cash-mad', 5_000],
+      ['wallet-mad', 5_000],
+    ]);
+    const base = baseBalances(accounts, own, EUR, UNITS, '2026-06-01', PRICES);
+    // 50.00 MAD → 4.651…, so each account rounds to 465 and the subtree is 930.
+    // Converting the 100.00 MAD total once would give 930 too here; what matters
+    // is that the parent equals the sum of the rows shown beneath it.
+    expect(base.own.get('cash-mad')).toBe(465);
+    expect(base.subtree.get('cash-mad')).toBe(930);
+  });
+
+  it('reports a missing rate per subtree instead of assuming 1.0', () => {
+    const own = new Map([['cash-mad', 506_350]]);
+    const base = baseBalances(accounts, own, EUR, UNITS, '2026-06-01', []);
+    expect(base.own.get('cash-mad')).toBe(0);
+    expect(base.missing.get('cash-mad')).toEqual(['MAD']);
+    // The gap propagates upward, so a parent total can say it is understated.
+    expect(base.missing.get('assets')).toEqual(['MAD']);
+  });
+
+  it('still converts an account stranded by a broken parent link', () => {
+    const orphan = [{ ...account('lost', 'nowhere', 'MAD') }];
+    const base = baseBalances(orphan, new Map([['lost', 107_500]]), EUR, UNITS, '2026-06-01', PRICES);
+    expect(base.subtree.get('lost')).toBe(10_000);
   });
 });

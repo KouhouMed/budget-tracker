@@ -30,7 +30,6 @@ import {
 import { accountsRepo } from '@/db/repositories/accounts';
 import { wouldCreateCycle } from '@/domain/accounts';
 import { displaySign } from '@/domain/accounts';
-import { convertTotals, type AccountBalance } from '@/domain/ledger';
 import type { Account, Minor } from '@/domain/types';
 import { useLedger } from '@/features/ledger/LedgerContext';
 import {
@@ -138,36 +137,32 @@ export function AccountTree() {
     return new Set(allNodeIds([...visibleByGroup.values()].flat()));
   }, [needle, expanded, visibleByGroup]);
 
+  // Converted figures come from the ledger's per-account conversion, not from a
+  // fresh conversion of each subtree: a group total is then the exact sum of the
+  // rows under it, and the same number the balance sheet and the dashboard show.
   const baseOf = useCallback(
-    (balance: AccountBalance | undefined): { minor: Minor; missing: string[] } => {
-      if (!balance) return { minor: 0, missing: [] };
-      return convertTotals(balance.subtree, ledger.base, ledger.units, ledger.asOf, ledger.prices);
-    },
-    [ledger.base, ledger.units, ledger.asOf, ledger.prices],
+    (accountId: string): { minor: Minor; missing: string[] } => ({
+      minor: ledger.base_balances.subtree.get(accountId) ?? 0,
+      missing: ledger.base_balances.missing.get(accountId) ?? [],
+    }),
+    [ledger.base_balances],
   );
 
   const groupTotals = useMemo(() => {
     const out = new Map<AccountGroupKey, { base: Minor; missing: string[] }>();
     for (const group of ACCOUNT_GROUPS) {
-      const totals = new Map<string, number>();
+      let base = 0;
+      const missing = new Set<string>();
       for (const root of grouped.get(group.key) ?? []) {
-        const balance = ledger.balances.get(root.account.id);
-        if (!balance) continue;
-        for (const [code, amount] of balance.subtree) {
-          totals.set(code, (totals.get(code) ?? 0) + amount);
+        base += ledger.base_balances.subtree.get(root.account.id) ?? 0;
+        for (const code of ledger.base_balances.missing.get(root.account.id) ?? []) {
+          missing.add(code);
         }
       }
-      const converted = convertTotals(
-        totals,
-        ledger.base,
-        ledger.units,
-        ledger.asOf,
-        ledger.prices,
-      );
-      out.set(group.key, { base: converted.minor, missing: converted.missing });
+      out.set(group.key, { base, missing: [...missing].sort() });
     }
     return out;
-  }, [grouped, ledger.balances, ledger.base, ledger.units, ledger.asOf, ledger.prices]);
+  }, [grouped, ledger.base_balances]);
 
   const netWorth =
     (groupTotals.get('assets')?.base ?? 0) + (groupTotals.get('liabilities')?.base ?? 0);
@@ -405,7 +400,7 @@ export function AccountTree() {
 
 interface AccountRowProps {
   row: AccountRowModel;
-  baseOf(balance: AccountBalance | undefined): { minor: Minor; missing: string[] };
+  baseOf(accountId: string): { minor: Minor; missing: string[] };
   dragId: string | null;
   dropId: string | null;
   onDragState(dragId: string | null, dropId: string | null): void;
@@ -434,7 +429,7 @@ function AccountRow({
   const account = row.node.account;
   const balance = ledger.balances.get(account.id);
   const commodity = ledger.commodityByCode.get(account.commodity);
-  const base = baseOf(balance);
+  const base = baseOf(account.id);
   const rowRef = useRef<HTMLDivElement>(null);
 
   const native = displaySign(account.type, balance?.subtreeOwn ?? 0);

@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { buildTree, fullNameIndex, indexById } from '@/domain/accounts';
-import { ownBalances, rollUpBalances } from '@/domain/ledger';
+import { baseBalances, ownBalances, rollUpBalances } from '@/domain/ledger';
 import type {
   Account,
   Commodity,
@@ -127,6 +127,11 @@ function snapshot(input: {
 
   const own = ownBalances(splits);
   const payees: Payee[] = [];
+  const units = new Map<string, CommodityUnit>(
+    commodities.map((c) => [c.code, { code: c.code, fraction: c.fraction }]),
+  );
+  const base = commodities.find((c) => c.code === 'EUR') ?? EUR;
+  const prices = input.prices ?? [];
 
   return {
     ready: true,
@@ -136,11 +141,9 @@ function snapshot(input: {
     fullNames: fullNameIndex(accounts),
     commodities,
     commodityByCode: new Map(commodities.map((c) => [c.code, c])),
-    units: new Map<string, CommodityUnit>(
-      commodities.map((c) => [c.code, { code: c.code, fraction: c.fraction }]),
-    ),
-    base: commodities.find((c) => c.code === 'EUR') ?? EUR,
-    prices: input.prices ?? [],
+    units,
+    base,
+    prices,
     transactions,
     transactionById: new Map(transactions.map((t) => [t.id, t])),
     splits,
@@ -150,6 +153,7 @@ function snapshot(input: {
     payeeById: new Map(),
     own,
     balances: rollUpBalances(accounts, own),
+    base_balances: baseBalances(accounts, own, base, units, input.asOf, prices),
     asOf: input.asOf,
   };
 }

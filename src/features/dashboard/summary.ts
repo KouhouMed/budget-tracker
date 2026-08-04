@@ -10,7 +10,7 @@
 import { isLiquidAssetType } from '@/domain/accounts';
 import { addMonths, monthOf, trailingMonths, type MonthKey } from '@/domain/dates';
 import { tryConvert } from '@/domain/fx';
-import { convertTotals } from '@/domain/ledger';
+import { baseBalances } from '@/domain/ledger';
 import type { Account, CommodityUnit, IsoDate, Minor } from '@/domain/types';
 import { ACCOUNT_GROUPS, groupOfType } from '@/features/ledger/groups';
 import type { LedgerSnapshot } from '@/features/ledger/LedgerContext';
@@ -95,49 +95,89 @@ export function buildSummary(ledger: LedgerSnapshot, asOf: IsoDate = ledger.asOf
   };
 
   // ------------------------------------------------------------ net worth
+  //
+  // **Aggregate, then convert — never the other way round.** Rounding does not
+  // distribute over addition: converting 233 MAD splits to the cent and adding
+  // the results is six cents short of converting their total once. Every figure
+  // below is therefore a conversion of an already-summed native amount, and the
+  // unit of conversion is the account, matching `domain/ledger.ts` and
+  // `domain/reports/rows.ts` so the dashboard, the account tree and the balance
+  // sheet cannot disagree.
   const balanceSheetTypes = new Set(
     ACCOUNT_GROUPS.filter((g) => g.key === 'assets' || g.key === 'liabilities').flatMap(
       (g) => g.types,
     ),
   );
 
+  const converted = baseBalances(
+    ledger.accounts,
+    ledger.own,
+    ledger.base,
+    ledger.units,
+    asOf,
+    ledger.prices,
+  );
+  for (const codes of converted.missing.values()) {
+    for (const code of codes) missing.add(code);
+  }
+
   let assets = 0;
   let liabilities = 0;
   for (const account of ledger.accounts) {
     if (!balanceSheetTypes.has(account.type)) continue;
-    const own = ledger.own.get(account.id) ?? 0;
-    if (own === 0) continue;
-    const base = toBase(own, account.commodity);
+    const base = converted.own.get(account.id) ?? 0;
+    if (base === 0) continue;
     if (groupOfType(account.type) === 'assets') assets += base;
     else liabilities += base;
   }
 
-  // Net worth over time: walk the ledger once, bucketing every balance-sheet
-  // split by month, then accumulate. One pass, not twelve.
-  const monthlyDelta = new Map<MonthKey, number>();
+  // One pass over the ledger, bucketing **native** amounts per (account, month).
+  // Everything monthly below reads from this, so a month's figure is one
+  // conversion of that month's total per account rather than one per split.
+  const nativeByAccount = new Map<string, Map<MonthKey, number>>();
   for (const transaction of ledger.transactions) {
     const bucket = monthOf(transaction.date_posted);
     for (const split of ledger.splitsByTransaction.get(transaction.id) ?? []) {
-      const account = ledger.accountById.get(split.account_id);
-      if (!account || !balanceSheetTypes.has(account.type)) continue;
       if (split.quantity_minor === 0) continue;
-      monthlyDelta.set(
-        bucket,
-        (monthlyDelta.get(bucket) ?? 0) + toBase(split.quantity_minor, account.commodity),
-      );
+      const account = ledger.accountById.get(split.account_id);
+      if (!account) continue;
+      const flow = account.type === 'INCOME' || account.type === 'EXPENSE';
+      if (!flow && !balanceSheetTypes.has(account.type)) continue;
+      let byMonth = nativeByAccount.get(account.id);
+      if (!byMonth) {
+        byMonth = new Map<MonthKey, number>();
+        nativeByAccount.set(account.id, byMonth);
+      }
+      byMonth.set(bucket, (byMonth.get(bucket) ?? 0) + split.quantity_minor);
     }
   }
 
   const netWorthSeries: Array<{ month: MonthKey; minor: Minor }> = [];
   {
-    // Start from the current total and walk backwards, subtracting each month's
-    // movement — exact, and immune to a missing early opening balance.
-    let running = assets + liabilities;
+    // Walk backwards from the balance that produced the headline, removing each
+    // month's native movement and re-converting what is left. Every point is
+    // then a converted *balance*, not a running total of converted movements —
+    // and the newest point is the headline itself, exactly.
+    const running = new Map<string, Minor>();
+    for (const account of ledger.accounts) {
+      if (!balanceSheetTypes.has(account.type)) continue;
+      const own = ledger.own.get(account.id) ?? 0;
+      if (own !== 0 || nativeByAccount.has(account.id)) running.set(account.id, own);
+    }
+
     const reversed: Array<{ month: MonthKey; minor: Minor }> = [];
     for (let i = months.length - 1; i >= 0; i--) {
       const key = months[i] as MonthKey;
-      reversed.push({ month: key, minor: running });
-      running -= monthlyDelta.get(key) ?? 0;
+      let total = 0;
+      for (const [accountId, amount] of running) {
+        const account = ledger.accountById.get(accountId);
+        if (account) total += toBase(amount, account.commodity);
+      }
+      reversed.push({ month: key, minor: total });
+      for (const [accountId, amount] of running) {
+        const delta = nativeByAccount.get(accountId)?.get(key) ?? 0;
+        if (delta !== 0) running.set(accountId, amount - delta);
+      }
     }
     netWorthSeries.push(...reversed.reverse());
   }
@@ -151,23 +191,21 @@ export function buildSummary(ledger: LedgerSnapshot, asOf: IsoDate = ledger.asOf
   const expenseByMonth = new Map<MonthKey, number>();
   const spendByAccount = new Map<string, number>();
 
-  for (const transaction of ledger.transactions) {
-    const bucket = monthOf(transaction.date_posted);
-    for (const split of ledger.splitsByTransaction.get(transaction.id) ?? []) {
-      const account = ledger.accountById.get(split.account_id);
-      if (!account || split.quantity_minor === 0) continue;
+  for (const [accountId, byMonth] of nativeByAccount) {
+    const account = ledger.accountById.get(accountId);
+    if (!account) continue;
+    if (account.type !== 'INCOME' && account.type !== 'EXPENSE') continue;
 
+    for (const [bucket, amount] of byMonth) {
+      if (amount === 0) continue;
+      const base = toBase(amount, account.commodity);
       if (account.type === 'INCOME') {
         // Income is stored as a credit; flip it so "earned" reads positive.
-        incomeByMonth.set(
-          bucket,
-          (incomeByMonth.get(bucket) ?? 0) - toBase(split.quantity_minor, account.commodity),
-        );
-      } else if (account.type === 'EXPENSE') {
-        const base = toBase(split.quantity_minor, account.commodity);
+        incomeByMonth.set(bucket, (incomeByMonth.get(bucket) ?? 0) - base);
+      } else {
         expenseByMonth.set(bucket, (expenseByMonth.get(bucket) ?? 0) + base);
         if (bucket === month) {
-          spendByAccount.set(split.account_id, (spendByAccount.get(split.account_id) ?? 0) + base);
+          spendByAccount.set(accountId, (spendByAccount.get(accountId) ?? 0) + base);
         }
       }
     }
@@ -233,11 +271,6 @@ export function buildSummary(ledger: LedgerSnapshot, asOf: IsoDate = ledger.asOf
     const own = balance?.subtreeOwn ?? 0;
     if (own === 0) continue;
 
-    const converted = balance
-      ? convertTotals(balance.subtree, ledger.base, ledger.units, asOf, ledger.prices)
-      : null;
-    for (const code of converted?.missing ?? []) missing.add(code);
-
     const list = liquidAccounts.get(account.commodity) ?? [];
     list.push({
       accountId: account.id,
@@ -245,7 +278,7 @@ export function buildSummary(ledger: LedgerSnapshot, asOf: IsoDate = ledger.asOf
       path: ledger.fullNames.get(account.id) ?? account.name,
       commodity: account.commodity,
       minor: own,
-      baseMinor: converted?.minor ?? null,
+      baseMinor: converted.subtree.get(account.id) ?? null,
       color: account.color,
       icon: account.icon,
     });

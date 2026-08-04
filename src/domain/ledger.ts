@@ -70,15 +70,14 @@ function addTo(totals: Map<string, number>, commodity: string, amount: Minor): v
 }
 
 /**
- * Roll own balances up the tree, in one post-order pass.
+ * Children by parent id, plus the forest's roots.
  *
- * O(accounts): each account's subtree map is merged into its parent's exactly
- * once, so a 116-account tree costs 116 merges, not 116 subtree walks.
+ * An account whose `parent_id` names no account we hold — or names itself — is
+ * a root: a broken parent link must not strand a balance outside every total.
  */
-export function rollUpBalances<T extends BalanceAccount>(
+function childIndex<T extends AccountLike>(
   accounts: readonly T[],
-  own: ReadonlyMap<string, Minor>,
-): Map<string, AccountBalance> {
+): { children: Map<string, T[]>; roots: T[] } {
   const byId = indexById(accounts);
   const children = new Map<string, T[]>();
   const roots: T[] = [];
@@ -92,6 +91,20 @@ export function rollUpBalances<T extends BalanceAccount>(
       roots.push(a);
     }
   }
+  return { children, roots };
+}
+
+/**
+ * Roll own balances up the tree, in one post-order pass.
+ *
+ * O(accounts): each account's subtree map is merged into its parent's exactly
+ * once, so a 116-account tree costs 116 merges, not 116 subtree walks.
+ */
+export function rollUpBalances<T extends BalanceAccount>(
+  accounts: readonly T[],
+  own: ReadonlyMap<string, Minor>,
+): Map<string, AccountBalance> {
+  const { children, roots } = childIndex(accounts);
 
   const totals = new Map<string, Map<string, number>>();
   const result = new Map<string, AccountBalance>();
@@ -192,6 +205,111 @@ export function convertTotals(
   }
 
   return { minor: acc, missing };
+}
+
+/**
+ * Base-currency balances, converted **once per account**.
+ *
+ * This is the rounding granularity the whole app agrees on, and the reason it
+ * exists is arithmetic rather than taste. A conversion rounds to the cent, and
+ * rounding is not distributive: converting 233 individual MAD splits and adding
+ * the results gives €475.83, while converting their €5,063.50 total once gives
+ * €475.89. Whichever figure a screen shows, every other screen must show the
+ * same one, so the ledger fixes the unit of conversion at the **account's own
+ * balance** — the smallest quantity that is a balance rather than a movement.
+ *
+ * Everything above that is plain addition of already-converted amounts, so a
+ * parent equals the sum of its children exactly, a group total equals the sum
+ * of its rows, and net worth equals the sum of the accounts it is made of.
+ *
+ * @see `domain/reports/rows.ts`, which holds report rows to the same unit.
+ */
+export interface BaseBalances {
+  /** Account id → its own balance, converted into the base currency once. */
+  own: Map<string, Minor>;
+  /** Account id → that account plus every descendant, in the base currency. */
+  subtree: Map<string, Minor>;
+  /** Account id → commodities in its subtree that had no usable rate. */
+  missing: Map<string, string[]>;
+}
+
+/**
+ * Convert every account's own balance once, then roll the converted amounts up
+ * the tree by addition.
+ *
+ * Missing rates are reported per subtree rather than assumed to be 1.0, exactly
+ * as {@link convertTotals} does — a silently mis-converted total is worse than
+ * a flagged one.
+ */
+export function baseBalances<T extends BalanceAccount>(
+  accounts: readonly T[],
+  own: ReadonlyMap<string, Minor>,
+  to: CommodityUnit,
+  units: ReadonlyMap<string, CommodityUnit>,
+  date: IsoDate,
+  prices: readonly PriceLike[],
+): BaseBalances {
+  const { children, roots } = childIndex(accounts);
+
+  const ownBase = new Map<string, Minor>();
+  const subtree = new Map<string, Minor>();
+  const missing = new Map<string, string[]>();
+
+  const visited = new Set<string>();
+  const stack: Array<{ account: T; expanded: boolean }> = roots.map((account) => ({
+    account,
+    expanded: false,
+  }));
+
+  const finish = (account: T): void => {
+    const amount = own.get(account.id) ?? 0;
+    let base = 0;
+    const gaps = new Set<string>();
+
+    if (amount !== 0) {
+      if (account.commodity === to.code) {
+        base = amount;
+      } else {
+        const from = units.get(account.commodity);
+        const converted = from ? tryConvert(amount, from, to, date, prices) : null;
+        if (converted === null) gaps.add(account.commodity);
+        else base = converted;
+      }
+    }
+
+    let total = base;
+    for (const child of children.get(account.id) ?? []) {
+      total += subtree.get(child.id) ?? 0;
+      for (const code of missing.get(child.id) ?? []) gaps.add(code);
+    }
+
+    ownBase.set(account.id, base);
+    subtree.set(account.id, total);
+    if (gaps.size > 0) missing.set(account.id, [...gaps].sort());
+  };
+
+  while (stack.length > 0) {
+    const frame = stack.pop() as { account: T; expanded: boolean };
+    const { account } = frame;
+    if (!frame.expanded) {
+      if (visited.has(account.id)) continue;
+      visited.add(account.id);
+      stack.push({ account, expanded: true });
+      for (const child of children.get(account.id) ?? []) {
+        if (!visited.has(child.id)) stack.push({ account: child, expanded: false });
+      }
+      continue;
+    }
+    finish(account);
+  }
+
+  // Accounts stranded by a parent cycle never reach the walk; give them their
+  // own converted balance rather than dropping them out of every total.
+  for (const account of accounts) {
+    if (!subtree.has(account.id)) finish(account);
+  }
+
+  return { own: ownBase, subtree, missing };
 }
 
 /**

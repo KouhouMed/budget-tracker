@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   convert,
+  convertMany,
   findImplausiblePrices,
   findRate,
   impliedRate,
@@ -368,5 +369,78 @@ describe('findRate with flagged rates', () => {
   it('converts through the sound rate, not the artefact', () => {
     // 1000.00 MAD at 0.0939 is 93.90 EUR, not 1000.00 EUR.
     expect(convert(100_000, MAD, EUR, '2026-06-05', PRICES)).toBe(9390);
+  });
+});
+
+describe('convertMany', () => {
+  const rate = R.make(2937n, 31_250n); // MAD → EUR, the real ledger's current rate
+
+  it('rounds once for the whole set, not once per amount', () => {
+    // 5,063.50 MAD is €475.887984 — €475.89. Converting the parts separately
+    // and adding them gives €475.83, which is the bug this exists to prevent.
+    const amounts = new Array<number>(233).fill(2173);
+    const parts = convertMany(amounts, MAD, EUR, rate);
+    const total = parts.reduce((a, b) => a + b, 0);
+
+    const perAmount = amounts.reduce(
+      (a, amount) => a + convert(amount, MAD, EUR, '2026-08-04', [price('MAD', 'EUR', '2026-01-01', '2937', '31250')]),
+      0,
+    );
+
+    expect(total).toBe(
+      convert(
+        amounts.reduce((a, b) => a + b, 0),
+        MAD,
+        EUR,
+        '2026-08-04',
+        [price('MAD', 'EUR', '2026-01-01', '2937', '31250')],
+      ),
+    );
+    expect(perAmount).toBeLessThan(total);
+  });
+
+  it('keeps every part within one minor unit of its own exact value', () => {
+    const amounts = [1, 7, 33, 250, 1099, 5_000, 123_456];
+    const parts = convertMany(amounts, MAD, EUR, rate);
+    for (let i = 0; i < amounts.length; i++) {
+      const exact = R.toApproximateNumber(
+        R.multiply(R.fromMinor(amounts[i] as number, MAD.fraction), rate),
+      ) * EUR.fraction;
+      expect(Math.abs((parts[i] as number) - exact)).toBeLessThan(1);
+    }
+  });
+
+  it('adds up for a mix of debits and credits', () => {
+    const amounts = [-12_345, 6_789, -1, 0, 55_555, -99_999];
+    const parts = convertMany(amounts, MAD, EUR, rate);
+    const total = amounts.reduce((a, b) => a + b, 0);
+    expect(parts.reduce((a, b) => a + b, 0)).toBe(
+      R.toMinorRounded(R.multiply(R.fromMinor(total, MAD.fraction), rate), EUR.fraction),
+    );
+  });
+
+  it('does not depend on the order the amounts arrive in', () => {
+    const amounts = [1, 7, 33, 250, 1099, 5_000, 123_456];
+    const forward = convertMany(amounts, MAD, EUR, rate).reduce((a, b) => a + b, 0);
+    const reverse = convertMany([...amounts].reverse(), MAD, EUR, rate).reduce((a, b) => a + b, 0);
+    expect(reverse).toBe(forward);
+  });
+
+  it('is the identity-shaped case for an empty set', () => {
+    expect(convertMany([], MAD, EUR, rate)).toEqual([]);
+  });
+
+  it('sums exactly across a wide sweep of rates and amounts', () => {
+    for (let denom = 1; denom <= 40; denom++) {
+      for (let num = 1; num <= 20; num++) {
+        const r = R.make(BigInt(num), BigInt(denom * 7));
+        const amounts = [3, -17, 101, 9_999, -250_000, 1];
+        const parts = convertMany(amounts, MAD, EUR, r);
+        const total = amounts.reduce((a, b) => a + b, 0);
+        expect(parts.reduce((a, b) => a + b, 0)).toBe(
+          R.toMinorRounded(R.multiply(R.fromMinor(total, MAD.fraction), r), EUR.fraction),
+        );
+      }
+    }
   });
 });

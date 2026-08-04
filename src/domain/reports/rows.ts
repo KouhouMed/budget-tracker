@@ -10,8 +10,7 @@
 
 import { fullNameIndex, type AccountLike } from '../accounts';
 import { monthOf } from '../dates';
-import { findRate } from '../fx';
-import * as R from '../rational';
+import { convertMany, findRate } from '../fx';
 import type { Rational } from '../rational';
 import { applyFilter, compileFilter, type CompiledFilter, type Filter, type FilterableRow } from '../filter';
 import type {
@@ -82,8 +81,7 @@ export function buildReportRows(input: BuildRowsInput): ReportRow[] {
 
   // A rate is a function of (commodity, date), and the same pair repeats across
   // thousands of splits. Caching the *rate* rather than a converted amount
-  // turns thousands of fallback-chain walks into a few dozen, and still applies
-  // the exact rational per row, so nothing is rounded twice.
+  // turns thousands of fallback-chain walks into a few dozen.
   const rateCache = new Map<string, Rational | null>();
 
   const rateFor = (from: CommodityUnit, date: IsoDate): Rational | null => {
@@ -96,20 +94,30 @@ export function buildReportRows(input: BuildRowsInput): ReportRow[] {
     return rate;
   };
 
-  const convertTo = (
+  const historical = new ConversionBook();
+  const current = new ConversionBook();
+
+  /**
+   * Register a row's conversion. Returns `null` when no rate exists, `0`/the
+   * amount itself when nothing needs converting, and otherwise a placeholder
+   * that {@link ConversionBook.settle} overwrites once the whole bucket is
+   * known.
+   */
+  const stage = (
+    book: ConversionBook,
+    index: number,
     amount: Minor,
     from: CommodityUnit | undefined,
     date: IsoDate,
+    bucket: string,
   ): Minor | null => {
     if (!from) return null;
     if (from.code === currency.base.code) return amount;
     if (amount === 0) return 0;
     const rate = rateFor(from, date);
     if (rate === null) return null;
-    return R.toMinorRounded(
-      R.multiply(R.fromMinor(amount, from.fraction), rate),
-      currency.base.fraction,
-    );
+    book.stage(bucket, index, amount, rate, from, currency.base);
+    return 0;
   };
 
   const rows: ReportRow[] = [];
@@ -121,6 +129,7 @@ export function buildReportRows(input: BuildRowsInput): ReportRow[] {
 
     const unit = currency.units.get(account.commodity);
     const siblings = splitsByTransaction.get(t.id) ?? [];
+    const index = rows.length;
 
     rows.push({
       transaction_id: t.id,
@@ -144,14 +153,95 @@ export function buildReportRows(input: BuildRowsInput): ReportRow[] {
 
       quantity_minor: s.quantity_minor,
       value_minor: s.value_minor,
-      base_historical: convertTo(s.quantity_minor, unit, t.date_posted),
-      base_current: convertTo(s.quantity_minor, unit, currency.asOf),
+      // A rate is shared by every split in the same bucket, so historical
+      // conversion buckets by the rate itself; the current-rate figure restates
+      // a *balance*, and a balance belongs to an account.
+      base_historical: stage(
+        historical,
+        index,
+        s.quantity_minor,
+        unit,
+        t.date_posted,
+        account.commodity,
+      ),
+      base_current: stage(current, index, s.quantity_minor, unit, currency.asOf, account.id),
 
       account_ids: [...new Set(siblings.map((x) => x.account_id))],
     });
   }
 
+  historical.settle(rows, 'base_historical');
+  current.settle(rows, 'base_current');
+
   return rows;
+}
+
+// ---------------------------------------------------------------------------
+// Conversion, rounded once per bucket
+// ---------------------------------------------------------------------------
+
+/**
+ * Rows sharing one rate, converted as a group.
+ *
+ * Every report is a fold over these rows, so the granularity at which a row's
+ * base-currency figure is rounded *is* the granularity every total is rounded
+ * at. Rounding per row means rounding 3,700 times, and 233 half-cents of that
+ * is six euro-cents of disagreement with the account tree on the same holding.
+ *
+ * A bucket is the set of rows one conversion covers. {@link convertMany} then
+ * rounds it once and apportions the result, so a bucket's rows add up to exactly
+ * what converting the bucket's total would give:
+ *
+ * - **current** rate — keyed by account. The figure restates a *balance*, and
+ *   an account's own balance is the smallest quantity that is a balance rather
+ *   than a movement. `domain/ledger.ts` converts at the same unit, so a balance
+ *   sheet, an account tree and a dashboard headline over the same accounts are
+ *   identical rather than merely close.
+ * - **historical** rate — keyed by commodity. Each row converts at its own
+ *   date's rate, which is right; bucketing by commodity groups the rows that
+ *   resolved to the same rate, so rounding happens once per distinct rate
+ *   applied rather than once per row.
+ */
+class ConversionBook {
+  /** Bucket key and rate → the rows it covers. */
+  private readonly buckets = new Map<string, ConversionBucket>();
+
+  stage(
+    key: string,
+    index: number,
+    amount: Minor,
+    rate: Rational,
+    from: CommodityUnit,
+    to: CommodityUnit,
+  ): void {
+    const bucketKey = `${key}|${rate.num}/${rate.denom}`;
+    let bucket = this.buckets.get(bucketKey);
+    if (!bucket) {
+      bucket = { rate, from, to, indices: [], amounts: [] };
+      this.buckets.set(bucketKey, bucket);
+    }
+    bucket.indices.push(index);
+    bucket.amounts.push(amount);
+  }
+
+  /** Write each bucket's share of its single rounded conversion onto the rows. */
+  settle(rows: ReportRow[], field: 'base_historical' | 'base_current'): void {
+    for (const bucket of this.buckets.values()) {
+      const shares = convertMany(bucket.amounts, bucket.from, bucket.to, bucket.rate);
+      for (let i = 0; i < bucket.indices.length; i++) {
+        const row = rows[bucket.indices[i] as number] as ReportRow;
+        row[field] = shares[i] as Minor;
+      }
+    }
+  }
+}
+
+interface ConversionBucket {
+  rate: Rational;
+  from: CommodityUnit;
+  to: CommodityUnit;
+  indices: number[];
+  amounts: Minor[];
 }
 
 /** Present a report row to the filter engine. */
