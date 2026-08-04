@@ -209,6 +209,32 @@ Auto-categorization for imports and entry suggestions.
 Condition fields: `description`, `memo`, `amount`, `account`, `date`, `currency`.
 Ops: `contains`, `equals`, `regex`, `starts_with`, `gt`, `lt`, `between`.
 
+Rules run lowest `priority` first and every condition of a rule must match. The
+first matching rule wins **per action**, so a broad "tag anything from this bank"
+rule and a narrow "this is groceries" rule compose rather than fight; tags
+accumulate across rules. An invalid regex matches nothing, never everything.
+
+### planning_transfers
+The audit trail for planning moves. `budget_amounts` and `envelope_allocations`
+hold the plan's *state*; this holds *what was done to it*.
+
+| field | type | notes |
+|---|---|---|
+| kind | enum | `budget_reallocation` \| `envelope_fund` \| `envelope_move` |
+| budget_id | uuid | nullable; set for reallocations |
+| period | text | `period_index` for a budget, the period's first day for an envelope |
+| from_id | uuid | account or envelope; null means unallocated cash |
+| to_id | uuid | account or envelope |
+| amount_minor | bigint | always positive — the direction is in the two ids |
+| note | text | |
+| reverted_at | timestamptz | set by an undo; the row is never deleted |
+
+Moving €50 from Gifts to Food is one decision, not two edits that happen to net
+to zero, and a month later nothing else can tell them apart. Undo writes the
+inverse and stamps `reverted_at` — a trail that can erase its own entries is not
+a trail. `from_id`/`to_id` are deliberately **not** foreign keys: the trail has
+to outlive the deletion of an envelope, which is exactly when it matters most.
+
 ## Local-only tables (Dexie, never synced)
 
 | table | purpose |

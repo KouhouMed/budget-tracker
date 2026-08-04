@@ -35,6 +35,7 @@ next.
 | 5 | `0005_rls.sql` | row-level security + `updated_at` triggers |
 | 6 | `0006_balance_trigger.sql` | the deferred `sum(value_minor) = 0` constraint |
 | 7 | `0007_price_plausibility.sql` | `prices.implausible` — the FX plausibility guard |
+| 8 | `0008_planning_transfers.sql` | `planning_transfers` — the audit trail for budget reallocations and envelope moves |
 
 Order matters: later files reference tables and functions the earlier ones
 create.

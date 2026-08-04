@@ -105,6 +105,7 @@ const TABLE_ORDER: SyncedTable[] = [
   'goals',
   'scheduled_transactions',
   'rules',
+  'planning_transfers',
 ];
 
 export async function push(

@@ -18,6 +18,7 @@ import type {
   Goal,
   OutboxEntry,
   Payee,
+  PlanningTransfer,
   Price,
   Rule,
   ScheduledTransaction,
@@ -50,6 +51,7 @@ export class BudgetDb extends Dexie {
   goals!: Table<Goal, string>;
   scheduled_transactions!: Table<ScheduledTransaction, string>;
   rules!: Table<Rule, string>;
+  planning_transfers!: Table<PlanningTransfer, string>;
 
   // Local-only — never synced
   outbox!: Table<OutboxEntry, number>;
@@ -105,6 +107,16 @@ export class BudgetDb extends Dexie {
             if (row.implausible === undefined) row.implausible = false;
           });
       });
+
+    // v3 — `planning_transfers` (Phase 4).
+    //
+    // Budget amounts and envelope allocations record what the plan *is*; this
+    // records what was done to it. Without it, "move €50 from Gifts to Food" is
+    // indistinguishable from two unrelated edits a month later, and there is
+    // nothing to undo.
+    this.version(3).stores({
+      planning_transfers: 'id, kind, budget_id, period, from_id, to_id, updated_at',
+    });
   }
 
   /** Typed accessor for a synced table by name. */

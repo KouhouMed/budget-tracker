@@ -306,6 +306,44 @@ export interface Rule extends SyncMeta {
   enabled: boolean;
 }
 
+export const PLANNING_TRANSFER_KINDS = [
+  'budget_reallocation',
+  'envelope_fund',
+  'envelope_move',
+] as const;
+export type PlanningTransferKind = (typeof PLANNING_TRANSFER_KINDS)[number];
+
+/**
+ * The audit trail for planning moves.
+ *
+ * Budget amounts and envelope allocations hold the *state*; this table holds
+ * *what happened to it*. Moving €50 from Gifts to Food is not the same event as
+ * two independent edits that happen to net to zero, and a month later the only
+ * way to tell them apart — or to undo one — is to have recorded it as a move.
+ *
+ * An undo writes the inverse and stamps `reverted_at` rather than deleting the
+ * row: a trail that can erase its own entries is not a trail.
+ */
+export interface PlanningTransfer extends SyncMeta {
+  kind: PlanningTransferKind;
+  /** The budget a reallocation belongs to. Null for envelope moves. */
+  budget_id: string | null;
+  /**
+   * Which period the move landed in: `period_index` for a budget (as a string),
+   * or the period's first day for an envelope.
+   */
+  period: string;
+  /** Source — an account id, an envelope id, or null for unallocated cash. */
+  from_id: string | null;
+  /** Destination — an account id or an envelope id. */
+  to_id: string | null;
+  /** Always positive; the direction lives in `from_id`/`to_id`. */
+  amount_minor: Minor;
+  note: string | null;
+  /** Set when the move was undone. The row itself is never removed. */
+  reverted_at: IsoTimestamp | null;
+}
+
 // ---------------------------------------------------------------------------
 // Local-only tables (Dexie, never synced)
 // ---------------------------------------------------------------------------
@@ -325,6 +363,7 @@ export const SYNCED_TABLES = [
   'goals',
   'scheduled_transactions',
   'rules',
+  'planning_transfers',
 ] as const;
 export type SyncedTable = (typeof SYNCED_TABLES)[number];
 

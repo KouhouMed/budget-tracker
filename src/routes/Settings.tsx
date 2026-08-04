@@ -2,6 +2,8 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '@/db/db';
 import { ImportPanel } from '@/features/import/ImportPanel';
 import { SyncPanel } from '@/features/sync/SyncPanel';
+import { PlanningProvider } from '@/features/planning/PlanningContext';
+import { RulesPanel } from '@/features/rules/RulesPanel';
 import {
   Card,
   CardBody,
@@ -44,6 +46,10 @@ export function Settings() {
       <div className="space-y-6">
         <ImportPanel />
         <SyncPanel />
+
+        <PlanningProvider>
+          <RulesPanel />
+        </PlanningProvider>
 
         <Card>
           <CardHeader title="Appearance" />

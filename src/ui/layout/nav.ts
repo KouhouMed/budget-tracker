@@ -1,9 +1,12 @@
 import {
   ArrowLeftRight,
+  CalendarClock,
   LayoutDashboard,
   PiggyBank,
   Settings,
+  Target,
   Wallet,
+  WalletCards,
   BarChart3,
   type LucideIcon,
 } from 'lucide-react';
@@ -22,5 +25,8 @@ export const NAV_ITEMS: NavItem[] = [
   { to: '/transactions', label: 'Transactions', icon: ArrowLeftRight, primary: true },
   { to: '/reports', label: 'Reports', icon: BarChart3, primary: true },
   { to: '/budgets', label: 'Budgets', icon: PiggyBank, primary: false },
+  { to: '/envelopes', label: 'Envelopes', icon: WalletCards, primary: false },
+  { to: '/goals', label: 'Goals', icon: Target, primary: false },
+  { to: '/scheduled', label: 'Scheduled', icon: CalendarClock, primary: false },
   { to: '/settings', label: 'Settings', icon: Settings, primary: true },
 ];

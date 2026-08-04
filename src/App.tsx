@@ -25,7 +25,12 @@ const AccountRegister = lazy(() =>
   import('@/routes/Transactions').then((m) => ({ default: m.AccountRegister })),
 );
 const Reports = lazy(() => import('@/routes/Reports'));
-const Budgets = lazy(() => import('@/routes/Placeholders').then((m) => ({ default: m.Budgets })));
+const Budgets = lazy(() => import('@/routes/Planning').then((m) => ({ default: m.BudgetsRoute })));
+const Envelopes = lazy(() => import('@/routes/Planning').then((m) => ({ default: m.EnvelopesRoute })));
+const Goals = lazy(() => import('@/routes/Planning').then((m) => ({ default: m.GoalsRoute })));
+const Scheduled = lazy(() =>
+  import('@/routes/Planning').then((m) => ({ default: m.ScheduledRoute })),
+);
 const Settings = lazy(() => import('@/routes/Settings').then((m) => ({ default: m.Settings })));
 
 type BootState = { phase: 'loading' } | { phase: 'ready' } | { phase: 'failed'; error: string };
@@ -155,6 +160,9 @@ export function App() {
                 <Route path="reports" element={<Reports />} />
                 <Route path="reports/:slug" element={<Reports />} />
                 <Route path="budgets" element={<Budgets />} />
+                <Route path="envelopes" element={<Envelopes />} />
+                <Route path="goals" element={<Goals />} />
+                <Route path="scheduled" element={<Scheduled />} />
                 <Route path="settings" element={<Settings />} />
                 <Route path="*" element={<NotFound />} />
               </Route>

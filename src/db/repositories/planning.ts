@@ -2,9 +2,10 @@
  * Planning repositories: budgets, budget amounts, envelopes, envelope
  * allocations, goals, scheduled transactions and rules.
  *
- * Phase 1 provides typed CRUD only — the planning *logic* lands in Phase 4.
- * Every mutating call still goes through `createRepository`, so these tables
- * sync from day one.
+ * The planning *logic* lives in `domain/budget.ts`, `domain/envelope.ts`,
+ * `domain/goal.ts`, `domain/recurrence.ts` and `domain/rules.ts`; these are the
+ * typed CRUD it reads and writes through. Every mutating call goes through
+ * `createRepository`, so every planning table syncs like any other.
  */
 
 import type {
@@ -14,6 +15,7 @@ import type {
   EnvelopeAllocation,
   Goal,
   IsoDate,
+  PlanningTransfer,
   Rule,
   ScheduledTransaction,
 } from '@/domain/types';
@@ -177,6 +179,40 @@ export function createRulesRepository(database: BudgetDb = defaultDb): RulesRepo
   };
 }
 
+export interface PlanningTransfersRepository extends Repository<PlanningTransfer> {
+  /** Newest first — the order an audit trail is read in. */
+  recent(limit?: number): Promise<PlanningTransfer[]>;
+  forBudget(budgetId: string): Promise<PlanningTransfer[]>;
+  forPeriod(period: string): Promise<PlanningTransfer[]>;
+}
+
+export function createPlanningTransfersRepository(
+  database: BudgetDb = defaultDb,
+): PlanningTransfersRepository {
+  const base = createRepository<PlanningTransfer>('planning_transfers', database);
+  // UUID v7 is time-sortable, so id order is creation order — no clock needed.
+  const newestFirst = (rows: PlanningTransfer[]): PlanningTransfer[] =>
+    [...rows].sort((a, b) => (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
+
+  return {
+    ...base,
+    get dexie() {
+      return base.dexie;
+    },
+    async recent(limit = 50) {
+      return newestFirst(await base.getAll()).slice(0, limit);
+    },
+    async forBudget(budgetId) {
+      const rows = await base.dexie.where('budget_id').equals(budgetId).toArray();
+      return newestFirst(rows.filter((r) => r.deleted_at === null));
+    },
+    async forPeriod(period) {
+      const rows = await base.dexie.where('period').equals(period).toArray();
+      return newestFirst(rows.filter((r) => r.deleted_at === null));
+    },
+  };
+}
+
 export const budgetsRepo = createBudgetsRepository();
 export const budgetAmountsRepo = createBudgetAmountsRepository();
 export const envelopesRepo = createEnvelopesRepository();
@@ -184,3 +220,4 @@ export const envelopeAllocationsRepo = createEnvelopeAllocationsRepository();
 export const goalsRepo = createGoalsRepository();
 export const scheduledTransactionsRepo = createScheduledTransactionsRepository();
 export const rulesRepo = createRulesRepository();
+export const planningTransfersRepo = createPlanningTransfersRepository();
