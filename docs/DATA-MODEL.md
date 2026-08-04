@@ -41,10 +41,25 @@ Historical exchange rates. Stored as exact rationals, matching GnuCash.
 | value_num | bigint | numerator, e.g. 3125 |
 | value_denom | bigint | denominator, e.g. 294 |
 | source | text | `user`, `import`, `api`, `transaction` |
+| implausible | bool | failed the plausibility guard; excluded from lookup |
 
 Seed: the 21 rates from the 2026 file. Rate lookup for a date takes the most
 recent price at or before that date; falls back to nearest later price; if the
 pair is missing, tries the inverse, then a triangulation through base currency.
+
+**Plausibility guard.** GnuCash's transfer dialog writes a price row for every
+cross-currency entry, and writes `1/1` when an amount is typed into the rate
+field. The real files contain six such MAD→EUR quotes on 2026-06-03 and one on
+2025-06-08; against a true rate of ~0.094 they are 10.6× (and 21× for the `2/1`)
+out, which would multiply every converted figure near those dates by the same
+factor. Each quote is therefore compared against the **median of its own
+`(commodity, currency)` pair** and flagged when it deviates by more than a
+configurable factor (default 4×, either direction) — never hardcoded to a pair.
+
+Flagged rows are imported, not dropped: a dropped bad quote is indistinguishable
+from a quote that was never there. They are skipped by rate lookup, so the
+fallback chain resolves through the nearest sound quote instead, and listed in
+the data-health panel where the rate can be deleted or kept.
 
 ### accounts
 Hierarchical, unlimited depth.

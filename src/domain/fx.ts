@@ -21,6 +21,12 @@ export interface PriceLike {
   date: IsoDate;
   value_num: string | number | bigint;
   value_denom: string | number | bigint;
+  /**
+   * Flagged by the plausibility guard as too far from the pair's median to be a
+   * real quote. Kept in the ledger (deleting it would hide real data) but
+   * skipped by rate lookup — see {@link findImplausiblePrices}.
+   */
+  implausible?: boolean;
 }
 
 /** How a rate was obtained — surfaced in the UI so a rate is never a mystery. */
@@ -37,11 +43,20 @@ export interface RateResult {
 export interface RateOptions {
   /** Pivot currency for triangulation. Defaults to `BASE_CURRENCY`. */
   base?: string;
+  /**
+   * Use rates the plausibility guard flagged. Off by default: a quote that is
+   * 10× the pair's median is an entry-dialog artefact, and converting through
+   * one silently multiplies a whole report by ten.
+   */
+  includeImplausible?: boolean;
 }
 
-function rationalOf(p: PriceLike): Rational {
+/** The exact rate a price row states. */
+export function rateOf(p: PriceLike): Rational {
   return R.make(BigInt(p.value_num), BigInt(p.value_denom));
 }
+
+const rationalOf = rateOf;
 
 /**
  * Most recent price at or before `date`; falls back to the nearest later price.
@@ -52,12 +67,17 @@ function lookupOrderedPair(
   currency: string,
   date: IsoDate,
   prices: readonly PriceLike[],
+  includeImplausible = false,
 ): { rate: Rational; provenance: 'direct' | 'later'; date: IsoDate } | null {
   let atOrBefore: PriceLike | null = null;
   let nearestLater: PriceLike | null = null;
 
   for (const p of prices) {
     if (p.commodity !== commodity || p.currency !== currency) continue;
+    // A flagged rate falls through to the rest of the chain rather than
+    // resolving the date, so an implausible quote on the exact day does not
+    // shadow a sound one from the day before.
+    if (p.implausible === true && !includeImplausible) continue;
     if (p.date <= date) {
       if (atOrBefore === null || p.date > atOrBefore.date) atOrBefore = p;
     } else {
@@ -95,18 +115,20 @@ export function findRate(
 ): RateResult | null {
   if (from === to) return { rate: R.ONE, provenance: 'identity', date: null };
 
-  const direct = lookupOrderedPair(from, to, date, prices);
+  const loose = options.includeImplausible ?? false;
+
+  const direct = lookupOrderedPair(from, to, date, prices, loose);
   if (direct) return direct;
 
-  const inverse = lookupOrderedPair(to, from, date, prices);
+  const inverse = lookupOrderedPair(to, from, date, prices, loose);
   if (inverse && !R.isZero(inverse.rate)) {
     return { rate: R.invert(inverse.rate), provenance: 'inverse', date: inverse.date };
   }
 
   const base = options.base ?? BASE_CURRENCY;
   if (from !== base && to !== base) {
-    const fromBase = findRateWithoutTriangulation(from, base, date, prices);
-    const baseTo = findRateWithoutTriangulation(base, to, date, prices);
+    const fromBase = findRateWithoutTriangulation(from, base, date, prices, loose);
+    const baseTo = findRateWithoutTriangulation(base, to, date, prices, loose);
     if (fromBase && baseTo) {
       return {
         rate: R.multiply(fromBase.rate, baseTo.rate),
@@ -125,11 +147,12 @@ function findRateWithoutTriangulation(
   to: string,
   date: IsoDate,
   prices: readonly PriceLike[],
+  includeImplausible = false,
 ): RateResult | null {
   if (from === to) return { rate: R.ONE, provenance: 'identity', date: null };
-  const direct = lookupOrderedPair(from, to, date, prices);
+  const direct = lookupOrderedPair(from, to, date, prices, includeImplausible);
   if (direct) return direct;
-  const inverse = lookupOrderedPair(to, from, date, prices);
+  const inverse = lookupOrderedPair(to, from, date, prices, includeImplausible);
   if (inverse && !R.isZero(inverse.rate)) {
     return { rate: R.invert(inverse.rate), provenance: 'inverse', date: inverse.date };
   }
@@ -216,4 +239,158 @@ export function impliedRate(
   const value = R.fromMinor(valueMinor, valueUnit.fraction);
   const quantity = R.fromMinor(quantityMinor, quantityUnit.fraction);
   return R.divide(quantity, value);
+}
+
+// ---------------------------------------------------------------------------
+// Plausibility
+// ---------------------------------------------------------------------------
+
+/**
+ * How far a quote may sit from its pair's median before it is treated as an
+ * artefact rather than a rate.
+ *
+ * 4× either way. Wide enough that a genuinely volatile pair (or a year of
+ * ordinary drift) is never flagged; narrow enough to catch the transfer-dialog
+ * `1/1` quotes GnuCash writes when the user types an amount instead of a rate,
+ * which for MAD→EUR are ~10× the truth.
+ */
+export const DEFAULT_PLAUSIBILITY_FACTOR = 4;
+
+export interface PlausibilityOptions {
+  /**
+   * A quote is implausible when it is more than this many times the median, or
+   * less than the median divided by it. Defaults to
+   * {@link DEFAULT_PLAUSIBILITY_FACTOR}.
+   */
+  factor?: number;
+  /**
+   * A median over one or two quotes is not a median. Pairs with fewer than this
+   * many quotes are never flagged. Default 3.
+   */
+  minSamples?: number;
+}
+
+/** `commodity|currency` — the key a pair's quotes are grouped under. */
+export function pairKey(commodity: string, currency: string): string {
+  return `${commodity}|${currency}`;
+}
+
+/**
+ * Median of a list of exact rationals.
+ *
+ * Odd counts take the middle value; even counts average the two middle ones,
+ * exactly (`(a + b) / 2` as a rational — no float, so the median of two
+ * GnuCash rationals is itself a GnuCash-precision rational).
+ *
+ * Returns `null` for an empty list.
+ */
+export function medianRational(values: readonly Rational[]): Rational | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort(R.compare);
+  const mid = sorted.length >> 1;
+  if (sorted.length % 2 === 1) return sorted[mid] as Rational;
+  const lower = sorted[mid - 1] as Rational;
+  const upper = sorted[mid] as Rational;
+  return R.divide(R.addR(lower, upper), R.make(2n));
+}
+
+/**
+ * Median quote per `(commodity, currency)` pair, keyed by {@link pairKey}.
+ *
+ * Non-positive quotes are excluded: they are not rates, and letting one into
+ * the median would drag the yardstick the outliers are measured against.
+ */
+export function medianRatesByPair(
+  prices: readonly PriceLike[],
+): Map<string, Rational> {
+  const grouped = new Map<string, Rational[]>();
+  for (const p of prices) {
+    const rate = rateOf(p);
+    if (rate.num <= 0n) continue;
+    const key = pairKey(p.commodity, p.currency);
+    const list = grouped.get(key);
+    if (list) list.push(rate);
+    else grouped.set(key, [rate]);
+  }
+
+  const out = new Map<string, Rational>();
+  for (const [key, rates] of grouped) {
+    const median = medianRational(rates);
+    if (median && median.num > 0n) out.set(key, median);
+  }
+  return out;
+}
+
+/**
+ * Is `rate` more than `factor`× away from `median`, in either direction?
+ *
+ * Compared as exact rationals: `rate > median * factor` or
+ * `rate * factor < median`.
+ */
+export function isImplausibleRate(
+  rate: Rational,
+  median: Rational,
+  factor: number = DEFAULT_PLAUSIBILITY_FACTOR,
+): boolean {
+  if (median.num <= 0n) return false;
+  if (rate.num <= 0n) return true;
+  const f = R.make(Math.round(factor * 1_000_000), 1_000_000);
+  if (R.compare(rate, R.multiply(median, f)) > 0) return true;
+  if (R.compare(R.multiply(rate, f), median) < 0) return true;
+  return false;
+}
+
+export interface ImplausiblePrice<T extends PriceLike = PriceLike> {
+  price: T;
+  /** The pair's median, which this quote was compared against. */
+  median: Rational;
+  /**
+   * How many times off the median the quote is, always ≥ 1. Approximate — for
+   * display only; the flag itself is decided exactly.
+   */
+  deviation: number;
+}
+
+/**
+ * Every quote that deviates from its own pair's median by more than `factor`.
+ *
+ * The median is taken per `(commodity, currency)` pair and never hardcoded to a
+ * currency, so this catches the same class of bug in any pair the user adds
+ * later. Quotes are reported, never dropped: an implausible rate that vanished
+ * on import would be indistinguishable from one that was never there.
+ */
+export function findImplausiblePrices<T extends PriceLike>(
+  prices: readonly T[],
+  options: PlausibilityOptions = {},
+): Array<ImplausiblePrice<T>> {
+  const factor = options.factor ?? DEFAULT_PLAUSIBILITY_FACTOR;
+  const minSamples = options.minSamples ?? 3;
+
+  const counts = new Map<string, number>();
+  for (const p of prices) {
+    if (rateOf(p).num <= 0n) continue;
+    const key = pairKey(p.commodity, p.currency);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+
+  const medians = medianRatesByPair(prices);
+  const out: Array<ImplausiblePrice<T>> = [];
+
+  for (const price of prices) {
+    const key = pairKey(price.commodity, price.currency);
+    if ((counts.get(key) ?? 0) < minSamples) continue;
+    const median = medians.get(key);
+    if (!median) continue;
+    const rate = rateOf(price);
+    if (!isImplausibleRate(rate, median, factor)) continue;
+
+    const ratio = R.toApproximateNumber(rate) / R.toApproximateNumber(median);
+    out.push({
+      price,
+      median,
+      deviation: ratio >= 1 ? ratio : ratio > 0 ? 1 / ratio : Infinity,
+    });
+  }
+
+  return out;
 }

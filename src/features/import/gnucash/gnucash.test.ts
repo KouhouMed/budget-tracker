@@ -14,6 +14,8 @@ import { dirname, resolve } from 'node:path';
 import { describe, it, expect, beforeAll, beforeEach, afterEach } from 'vitest';
 
 import { sumValues } from '@/domain/balance';
+import { findRate } from '@/domain/fx';
+import * as R from '@/domain/rational';
 import { createDb, type BudgetDb } from '@/db/db';
 import { initContext, resetContext } from '@/db/context';
 import { createAccountsRepository } from '@/db/repositories/accounts';
@@ -295,6 +297,59 @@ describe('merging both real files into one ledger', () => {
     // The real files contain three negative "rates" from balancing artefacts.
     const dropped = analysis.ledger.warnings.filter((w) => w.includes('non-positive rate'));
     expect(dropped).toHaveLength(3);
+  });
+
+  it('flags the transfer-dialog artefact rates instead of storing them as real', () => {
+    // The 2026 file holds six MAD→EUR quotes on 2026-06-03 (five 1/1 and one
+    // 2/1) and the 2025 file one more 1/1 on 2025-06-08. The true rate is
+    // ~0.094, so a rate of 1 is 10× out. Same-day quotes collapse to one row
+    // first (the schema stores one rate per pair per day), leaving one flagged
+    // row per bogus date.
+    const flagged = analysis.ledger.implausiblePrices;
+    expect(flagged.map((p) => p.date).sort()).toEqual(['2025-06-08', '2026-06-03']);
+    for (const p of flagged) {
+      expect(p.commodity).toBe('MAD');
+      expect(p.currency).toBe('EUR');
+      expect(p.value).toBe('1/1');
+      expect(p.deviation).toBeGreaterThan(10);
+    }
+  });
+
+  it('imports the flagged rates rather than dropping them', () => {
+    const madEur = analysis.ledger.prices.filter(
+      (p) => p.commodity === 'MAD' && p.currency === 'EUR',
+    );
+    expect(madEur.filter((p) => p.implausible).map((p) => p.date).sort()).toEqual([
+      '2025-06-08',
+      '2026-06-03',
+    ]);
+    // Every other MAD→EUR quote is left usable.
+    for (const p of madEur.filter((x) => !x.implausible)) {
+      const rate = Number(p.value_num) / Number(p.value_denom);
+      expect(rate).toBeGreaterThan(0.09);
+      expect(rate).toBeLessThan(0.1);
+    }
+  });
+
+  it('leaves the sound EUR→MAD quotes alone', () => {
+    const eurMad = analysis.ledger.prices.filter(
+      (p) => p.commodity === 'EUR' && p.currency === 'MAD',
+    );
+    expect(eurMad.length).toBeGreaterThan(0);
+    expect(eurMad.every((p) => !p.implausible)).toBe(true);
+  });
+
+  it('warns about every rate it flagged', () => {
+    const warned = analysis.ledger.warnings.filter((w) => w.includes('flagged price'));
+    expect(warned).toHaveLength(analysis.ledger.implausiblePrices.length);
+  });
+
+  it('resolves a date covered only by an artefact through the previous sound rate', () => {
+    // 2026-06-03 has nothing but 1/1 quotes; the chain must fall back to
+    // 2026-05-31 (227/2300 ≈ 0.0987) rather than convert MAD 1:1 into EUR.
+    const rate = findRate('MAD', 'EUR', '2026-06-03', analysis.ledger.prices);
+    expect(rate?.date).toBe('2026-05-31');
+    expect(R.toApproximateNumber(rate?.rate as R.Rational)).toBeCloseTo(0.0987, 4);
   });
 
   it('maps both commodities with fraction 100', () => {

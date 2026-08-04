@@ -37,6 +37,26 @@
   --bt-shadow: 0 1px 2px oklch(21% 0.02 258 / 6%), 0 8px 24px -12px oklch(21% 0.02 258 / 18%);
 
   --bt-radius: 0.625rem;
+
+  /* Categorical chart series.
+     Eight fixed slots, assigned in order and never cycled — a ninth series
+     folds into "Other" rather than reusing slot 1, so colour always means the
+     same category. Validated (lightness band, chroma floor, adjacent-pair CVD
+     separation, normal-vision floor, contrast) against this app's own light
+     surface #ffffff and dark surface #15181f. Do not reorder: the ordering is
+     what keeps adjacent pairs distinguishable under colour-vision deficiency. */
+  --bt-series-1: #2a78d6; /* blue */
+  --bt-series-2: #eb6834; /* orange */
+  --bt-series-3: #1baf7a; /* aqua */
+  --bt-series-4: #eda100; /* yellow */
+  --bt-series-5: #e87ba4; /* magenta */
+  --bt-series-6: #008300; /* green */
+  --bt-series-7: #4a3aa7; /* violet */
+  --bt-series-8: #e34948; /* red */
+
+  /* Chart chrome, kept recessive so the data is the loudest thing on screen. */
+  --bt-grid: oklch(93% 0.005 250);
+  --bt-axis: oklch(74% 0.01 258);
 }
 
 .dark {
@@ -63,6 +83,21 @@
 
   --bt-ring: oklch(68% 0.16 268 / 50%);
   --bt-shadow: 0 1px 2px oklch(0% 0 0 / 40%), 0 8px 24px -12px oklch(0% 0 0 / 60%);
+
+  /* The same eight hues, re-stepped for the dark surface — a selected dark
+     palette, not an automatic flip of the light one. All eight clear 3:1
+     against #15181f. */
+  --bt-series-1: #3987e5;
+  --bt-series-2: #d95926;
+  --bt-series-3: #199e70;
+  --bt-series-4: #c98500;
+  --bt-series-5: #d55181;
+  --bt-series-6: #008300;
+  --bt-series-7: #9085e9;
+  --bt-series-8: #e66767;
+
+  --bt-grid: oklch(28% 0.014 262);
+  --bt-axis: oklch(45% 0.014 258);
 }
 
 @theme inline {

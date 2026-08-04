@@ -86,6 +86,25 @@ export class BudgetDb extends Dexie {
       conflict_log: 'id, table, row_id, resolved_at',
       ui_prefs: 'key',
     });
+
+    // v2 — `prices.implausible` (Phase 3).
+    //
+    // The column is not indexed: IndexedDB cannot use a boolean as a key, and
+    // the whole price table is held in memory anyway. Existing rows are
+    // backfilled to `false` rather than left `undefined`, so "not flagged" and
+    // "predates the guard" never have to be told apart at read time.
+    this.version(2)
+      .stores({
+        prices: 'id, [commodity+currency+date], commodity, currency, date, updated_at',
+      })
+      .upgrade(async (tx) => {
+        await tx
+          .table('prices')
+          .toCollection()
+          .modify((row: { implausible?: boolean }) => {
+            if (row.implausible === undefined) row.implausible = false;
+          });
+      });
   }
 
   /** Typed accessor for a synced table by name. */

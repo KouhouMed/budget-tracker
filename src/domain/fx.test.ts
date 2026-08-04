@@ -1,5 +1,15 @@
 import { describe, it, expect } from 'vitest';
-import { findRate, convert, tryConvert, impliedRate, MissingRateError, type PriceLike } from './fx';
+import {
+  convert,
+  findImplausiblePrices,
+  findRate,
+  impliedRate,
+  isImplausibleRate,
+  medianRational,
+  tryConvert,
+  MissingRateError,
+  type PriceLike,
+} from './fx';
 import * as R from './rational';
 
 const EUR = { code: 'EUR', fraction: 100 };
@@ -168,5 +178,195 @@ describe('impliedRate', () => {
 
   it('returns null for a zero value', () => {
     expect(impliedRate(0, EUR, 100, MAD)).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Plausibility
+// ---------------------------------------------------------------------------
+
+describe('medianRational', () => {
+  it('returns null for an empty list', () => {
+    expect(medianRational([])).toBeNull();
+  });
+
+  it('takes the middle value for an odd count', () => {
+    expect(medianRational([R.make(3, 1), R.make(1, 1), R.make(2, 1)])).toEqual(R.make(2, 1));
+  });
+
+  it('averages the two middle values for an even count', () => {
+    // sorted: 1, 2, 3, 4 → (2 + 3) / 2
+    const values = [R.make(1, 1), R.make(2, 1), R.make(4, 1), R.make(3, 1)];
+    expect(medianRational(values)).toEqual(R.make(5, 2));
+  });
+
+  it('averages exactly, never through a float', () => {
+    // (1/3 + 1/7) / 2 = (10/21) / 2 = 5/21
+    expect(medianRational([R.make(1, 3), R.make(1, 7)])).toEqual(R.make(5, 21));
+  });
+
+  it('sorts by value, not by numerator', () => {
+    // 1/2 < 2/3 < 9/10 — ordering on numerators alone would pick 1/2.
+    expect(medianRational([R.make(9, 10), R.make(1, 2), R.make(2, 3)])).toEqual(R.make(2, 3));
+  });
+
+  it('handles a single value', () => {
+    expect(medianRational([R.make(3125, 294)])).toEqual(R.make(3125, 294));
+  });
+});
+
+describe('isImplausibleRate', () => {
+  const median = R.make(94, 1000); // 0.094 — the true MAD→EUR rate
+
+  it('accepts a rate at the median', () => {
+    expect(isImplausibleRate(median, median)).toBe(false);
+  });
+
+  it('accepts a rate exactly at the factor, either way', () => {
+    expect(isImplausibleRate(R.make(376, 1000), median)).toBe(false); // 4×
+    expect(isImplausibleRate(R.make(235, 10_000), median)).toBe(false); // 1/4×
+  });
+
+  it('rejects a rate just outside the factor, either way', () => {
+    expect(isImplausibleRate(R.make(3761, 10_000), median)).toBe(true);
+    expect(isImplausibleRate(R.make(2349, 100_000), median)).toBe(true);
+  });
+
+  it('honours a custom factor', () => {
+    expect(isImplausibleRate(R.make(188, 1000), median, 2)).toBe(false); // exactly 2×
+    expect(isImplausibleRate(R.make(188, 1000), median, 1.5)).toBe(true);
+  });
+
+  it('treats a non-positive rate as implausible', () => {
+    expect(isImplausibleRate(R.make(-94, 1000), median)).toBe(true);
+    expect(isImplausibleRate(R.ZERO, median)).toBe(true);
+  });
+});
+
+describe('findImplausiblePrices', () => {
+  /**
+   * The real MAD→EUR quotes from the user's two GnuCash files, as the importer
+   * stores them (one row per pair per date). The true rate is ~0.094; the `1/1`
+   * rows are GnuCash transfer-dialog artefacts, off by 10.6×.
+   */
+  const MAD_EUR: PriceLike[] = [
+    price('MAD', 'EUR', '2025-06-08', '1', '1'), // artefact
+    price('MAD', 'EUR', '2025-11-30', '28169', '300000'), // 0.0938967
+    price('MAD', 'EUR', '2026-01-01', '2937', '31250'), // 0.093984
+    price('MAD', 'EUR', '2026-05-27', '939', '10000'), // 0.0939
+    price('MAD', 'EUR', '2026-05-29', '24', '241'), // 0.0995851
+    price('MAD', 'EUR', '2026-05-31', '227', '2300'), // 0.0986957
+    price('MAD', 'EUR', '2026-06-03', '1', '1'), // artefact
+    price('MAD', 'EUR', '2026-07-04', '2937', '31250'), // 0.093984
+  ];
+
+  it('flags the real-world 1/1 MAD→EUR quotes and nothing else', () => {
+    const issues = findImplausiblePrices(MAD_EUR);
+    expect(issues.map((i) => i.price.date).sort()).toEqual(['2025-06-08', '2026-06-03']);
+    for (const issue of issues) {
+      expect(issue.price.value_num).toBe('1');
+      expect(issue.deviation).toBeGreaterThan(10);
+    }
+  });
+
+  it('does not flag 0.0939 or 0.0968 against a ~0.094 median', () => {
+    const prices = [
+      ...MAD_EUR,
+      price('MAD', 'EUR', '2026-08-01', '939', '10000'), // 0.0939
+      price('MAD', 'EUR', '2026-08-02', '968', '10000'), // 0.0968
+    ];
+    const flagged = findImplausiblePrices(prices).map((i) => i.price.date);
+    expect(flagged).not.toContain('2026-08-01');
+    expect(flagged).not.toContain('2026-08-02');
+  });
+
+  it('flags a 2/1 quote as further off than a 1/1 one', () => {
+    const prices = [...MAD_EUR, price('MAD', 'EUR', '2026-06-04', '2', '1')];
+    const two = findImplausiblePrices(prices).find((i) => i.price.date === '2026-06-04');
+    expect(two).toBeDefined();
+    expect(two?.deviation).toBeGreaterThan(20);
+  });
+
+  it('reports the median each quote was compared against', () => {
+    const issues = findImplausiblePrices(MAD_EUR);
+    const median = issues[0]?.median as R.Rational;
+    expect(R.toApproximateNumber(median)).toBeGreaterThan(0.09);
+    expect(R.toApproximateNumber(median)).toBeLessThan(0.1);
+  });
+
+  it('is not hardcoded to a currency pair', () => {
+    const prices = [
+      price('BTC', 'EUR', '2026-01-01', '50000', '1'),
+      price('BTC', 'EUR', '2026-01-02', '51000', '1'),
+      price('BTC', 'EUR', '2026-01-03', '49000', '1'),
+      price('BTC', 'EUR', '2026-01-04', '1', '1'),
+    ];
+    const issues = findImplausiblePrices(prices);
+    expect(issues).toHaveLength(1);
+    expect(issues[0]?.price.date).toBe('2026-01-04');
+  });
+
+  it('never flags a pair with too few quotes to have a median', () => {
+    const prices = [
+      price('USD', 'EUR', '2026-01-01', '1', '1'),
+      price('USD', 'EUR', '2026-01-02', '92', '100'),
+    ];
+    expect(findImplausiblePrices(prices)).toHaveLength(0);
+  });
+
+  it('measures each ordered pair against itself, not against its inverse', () => {
+    const prices = [
+      ...MAD_EUR,
+      price('EUR', 'MAD', '2026-01-08', '429', '40'), // 10.725
+      price('EUR', 'MAD', '2026-05-27', '4000', '377'), // 10.610
+      price('EUR', 'MAD', '2026-06-03', '3125', '294'), // 10.629
+    ];
+    const issues = findImplausiblePrices(prices);
+    expect(issues.map((i) => i.price.date).sort()).toEqual(['2025-06-08', '2026-06-03']);
+    expect(issues.every((i) => i.price.commodity === 'MAD')).toBe(true);
+  });
+
+  it('honours a custom factor', () => {
+    expect(findImplausiblePrices(MAD_EUR, { factor: 100 })).toHaveLength(0);
+  });
+});
+
+describe('findRate with flagged rates', () => {
+  const flagged = (p: PriceLike): PriceLike => ({ ...p, implausible: true });
+
+  const PRICES: PriceLike[] = [
+    price('MAD', 'EUR', '2026-05-27', '939', '10000'),
+    flagged(price('MAD', 'EUR', '2026-06-03', '1', '1')),
+  ];
+
+  it('skips a flagged rate and falls through to the previous one', () => {
+    const r = findRate('MAD', 'EUR', '2026-06-05', PRICES);
+    expect(r?.date).toBe('2026-05-27');
+    expect(r?.rate).toEqual(R.make(939, 10_000));
+  });
+
+  it('skips a flagged rate dated exactly on the requested day', () => {
+    expect(findRate('MAD', 'EUR', '2026-06-03', PRICES)?.date).toBe('2026-05-27');
+  });
+
+  it('uses the flagged rate when asked explicitly', () => {
+    const r = findRate('MAD', 'EUR', '2026-06-05', PRICES, { includeImplausible: true });
+    expect(r?.date).toBe('2026-06-03');
+    expect(r?.rate).toEqual(R.ONE);
+  });
+
+  it('skips a flagged rate on the inverse leg too', () => {
+    const prices = [flagged(price('EUR', 'MAD', '2026-06-03', '1', '1'))];
+    expect(findRate('MAD', 'EUR', '2026-06-05', prices)).toBeNull();
+  });
+
+  it('reports no rate at all rather than converting through an artefact', () => {
+    const prices = [flagged(price('MAD', 'EUR', '2026-06-03', '1', '1'))];
+    expect(findRate('MAD', 'EUR', '2026-06-05', prices)).toBeNull();
+  });
+
+  it('converts through the sound rate, not the artefact', () => {
+    // 1000.00 MAD at 0.0939 is 93.90 EUR, not 1000.00 EUR.
+    expect(convert(100_000, MAD, EUR, '2026-06-05', PRICES)).toBe(9390);
   });
 });

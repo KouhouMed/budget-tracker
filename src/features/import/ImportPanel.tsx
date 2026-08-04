@@ -303,6 +303,43 @@ function ImportReportView({ report }: { report: ImportReport }) {
         </section>
       ) : null}
 
+      {report.implausiblePrices.length > 0 ? (
+        <section>
+          <h3 className="mb-2 text-xs font-medium tracking-wide text-warning uppercase">
+            Implausible exchange rates
+          </h3>
+          <p className="mb-2 text-sm text-muted">
+            Imported, but excluded from conversion until you decide. Each is more than 4× away
+            from its own pair&apos;s median — GnuCash writes these when an amount is typed into
+            the transfer dialog&apos;s rate field. Review them under Data health.
+          </p>
+          <Table>
+            <THead>
+              <TR>
+                <TH>Pair</TH>
+                <TH>Date</TH>
+                <TH numeric>Stored</TH>
+                <TH numeric>Median</TH>
+                <TH numeric>Off by</TH>
+              </TR>
+            </THead>
+            <TBody>
+              {report.implausiblePrices.slice(0, 25).map((p) => (
+                <TR key={`${p.commodity}-${p.currency}-${p.date}`}>
+                  <TD>
+                    {p.commodity} → {p.currency}
+                  </TD>
+                  <TD>{p.date}</TD>
+                  <TD numeric>{p.value}</TD>
+                  <TD numeric>{p.median}</TD>
+                  <TD numeric>{p.deviation.toFixed(1)}×</TD>
+                </TR>
+              ))}
+            </TBody>
+          </Table>
+        </section>
+      ) : null}
+
       {report.warnings.length > 0 ? (
         <details className="rounded-[var(--radius-card)] border border-border bg-surface-2 px-4 py-3">
           <summary className="cursor-pointer text-sm font-medium text-text">

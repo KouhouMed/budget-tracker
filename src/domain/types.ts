@@ -68,6 +68,13 @@ export interface Price extends SyncMeta {
   /** Denominator, e.g. 294. */
   value_denom: string;
   source: PriceSource;
+  /**
+   * Flagged by the FX plausibility guard: too far from this pair's median to be
+   * a real quote (GnuCash's transfer dialog writes `1/1` when the user types an
+   * amount into the rate field). Kept, because deleting it would hide real
+   * data, but excluded from rate lookup and surfaced in data health.
+   */
+  implausible: boolean;
 }
 
 /**

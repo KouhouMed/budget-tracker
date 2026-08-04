@@ -22,7 +22,13 @@ import { createPricesRepository } from '@/db/repositories/prices';
 import { createTransactionsRepository } from '@/db/repositories/ledger';
 import { readGnuCashFile, type GnuCashSource } from './decode';
 import { parseGnuCashXml, type GncBook } from './parse';
-import { mergeBooks, type MergedLedger, type MissingPriceRecord, type UnbalancedRecord } from './map';
+import {
+  mergeBooks,
+  type ImplausiblePriceRecord,
+  type MergedLedger,
+  type MissingPriceRecord,
+  type UnbalancedRecord,
+} from './map';
 
 export interface GnuCashInput {
   name: string;
@@ -53,6 +59,8 @@ export interface ImportReport {
   unbalanced: UnbalancedRecord[];
   /** Cross-currency pairs the FX fallback chain could not price. */
   missingPrices: MissingPriceRecord[];
+  /** Quotes flagged by the plausibility guard. Imported, excluded from lookup. */
+  implausiblePrices: ImplausiblePriceRecord[];
   warnings: string[];
   durationMs: number;
   /** False for a dry run — nothing was written. */
@@ -128,6 +136,7 @@ export async function importGnuCashFiles(
     transactions: { imported: 0, duplicatesSkipped: 0, splitsImported: 0 },
     unbalanced: [],
     missingPrices: [],
+    implausiblePrices: [],
     warnings: [],
     durationMs: 0,
     written: !dryRun,
@@ -155,6 +164,7 @@ export async function importGnuCashFiles(
       },
       unbalanced: ledger.unbalanced,
       missingPrices: ledger.missingPrices,
+      implausiblePrices: ledger.implausiblePrices,
       warnings: ledger.warnings,
       durationMs: Date.now() - started,
     });
@@ -339,6 +349,7 @@ export async function importGnuCashFiles(
     transactions: { imported, duplicatesSkipped, splitsImported },
     unbalanced: ledger.unbalanced,
     missingPrices: ledger.missingPrices,
+    implausiblePrices: ledger.implausiblePrices,
     warnings: ledger.warnings,
     durationMs: Date.now() - started,
   });

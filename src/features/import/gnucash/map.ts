@@ -13,7 +13,7 @@
 
 import * as R from '@/domain/rational';
 import { sumValues } from '@/domain/balance';
-import { findRate, type PriceLike } from '@/domain/fx';
+import { findImplausiblePrices, findRate, type PriceLike } from '@/domain/fx';
 import type {
   AccountType,
   CommodityKind,
@@ -112,6 +112,8 @@ export interface MappedPrice {
   value_num: string;
   value_denom: string;
   source: PriceSource;
+  /** Set by the plausibility guard; see {@link findImplausiblePrices}. */
+  implausible: boolean;
 }
 
 function mapPriceSource(price: GncPrice): PriceSource {
@@ -193,6 +195,19 @@ export interface MissingPriceRecord {
   date: string;
 }
 
+/** A quote the plausibility guard flagged. Imported, but not used for lookup. */
+export interface ImplausiblePriceRecord {
+  commodity: string;
+  currency: string;
+  date: string;
+  /** The stored quote, `"num/denom"`. */
+  value: string;
+  /** The pair's median it was compared against, `"num/denom"`. */
+  median: string;
+  /** How many times off the median, ≥ 1. */
+  deviation: number;
+}
+
 export interface MergedLedger {
   commodities: MappedCommodity[];
   prices: MappedPrice[];
@@ -202,6 +217,8 @@ export interface MergedLedger {
   unbalanced: UnbalancedRecord[];
   /** Cross-currency splits with no rate anywhere in the fallback chain. */
   missingPrices: MissingPriceRecord[];
+  /** Quotes too far from their pair's median to be real. Imported, but flagged. */
+  implausiblePrices: ImplausiblePriceRecord[];
   /** GUIDs seen more than once across the input files. */
   duplicateAccountIds: string[];
   duplicateTransactionIds: string[];
@@ -346,6 +363,7 @@ export function mergeBooks(books: readonly GncBook[]): MergedLedger {
           value_num: rational.num.toString(),
           value_denom: rational.denom.toString(),
           source: mapPriceSource(p),
+          implausible: false,
         },
       });
     }
@@ -354,6 +372,31 @@ export function mergeBooks(books: readonly GncBook[]): MergedLedger {
   const prices = [...priceByKey.values()]
     .map((e) => e.price)
     .sort((a, b) => a.date.localeCompare(b.date) || a.commodity.localeCompare(b.commodity));
+
+  // A rate that is 10× its pair's median is not a rate. GnuCash's transfer
+  // dialog writes one whenever an amount is typed into the rate field, and
+  // every report converting a transaction near that date inherits the error.
+  //
+  // Flag rather than drop: a dropped bad quote is indistinguishable from a
+  // quote that was never there, and the user is the one who can say which of
+  // the two it was. The flag is what keeps it out of `findRate`.
+  const implausiblePrices: ImplausiblePriceRecord[] = [];
+  for (const issue of findImplausiblePrices(prices)) {
+    issue.price.implausible = true;
+    implausiblePrices.push({
+      commodity: issue.price.commodity,
+      currency: issue.price.currency,
+      date: issue.price.date,
+      value: `${issue.price.value_num}/${issue.price.value_denom}`,
+      median: R.serialize(issue.median),
+      deviation: issue.deviation,
+    });
+    warnings.push(
+      `flagged price ${issue.price.commodity}/${issue.price.currency} on ${issue.price.date}: ` +
+        `${issue.price.value_num}/${issue.price.value_denom} is ${issue.deviation.toFixed(1)}× the pair's median ` +
+        `${R.serialize(issue.median)}; imported but excluded from rate lookup`,
+    );
+  }
 
   // --- transactions ------------------------------------------------------
   const transactionsByGuid = new Map<string, GncTransaction>();
@@ -439,6 +482,7 @@ export function mergeBooks(books: readonly GncBook[]): MergedLedger {
     transactions,
     unbalanced,
     missingPrices,
+    implausiblePrices,
     duplicateAccountIds,
     duplicateTransactionIds,
     warnings,
