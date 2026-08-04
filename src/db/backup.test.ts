@@ -6,6 +6,10 @@
  * jsdom because the round trip starts from a real GnuCash import, which goes
  * through the browser's `DOMParser` — the same path the app ships.
  *
+ * That ledger is the maintainer's own private GnuCash files. They are not in
+ * the repository, so the suites that import them skip themselves when the files
+ * are absent; the pure-validation suites below always run.
+ *
  * The claim this file exists to prove: a backup taken from a populated
  * database, restored into an empty one, reproduces the ledger exactly — every
  * row, every column, tombstones included. Anything less and "export a backup"
@@ -13,9 +17,6 @@
  */
 
 import 'fake-indexeddb/auto';
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { dirname, resolve } from 'node:path';
 import { describe, it, expect, beforeAll, beforeEach, afterEach } from 'vitest';
 
 import { createDb, type BudgetDb } from './db';
@@ -34,21 +35,13 @@ import {
 } from '@/domain/backup';
 import { importGnuCashFiles, type GnuCashInput } from '@/features/import/gnucash/import';
 import { SYNCED_TABLES } from '@/domain/types';
+import { gnuCashInputs, hasGnuCashFixtures } from '@/test/fixtures';
 
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
-
-function load(path: string): Uint8Array {
-  const buf = readFileSync(resolve(ROOT, path));
-  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-}
-
+/**
+ * Filled by a `beforeAll` inside each suite that needs it — a top-level load
+ * would throw on a clone without the files, even with every such suite skipped.
+ */
 let INPUTS: GnuCashInput[];
-beforeAll(() => {
-  INPUTS = [
-    { name: 'Finance_2025.xac', data: load('Finance_2025.xac') },
-    { name: 'Finance_2026.gnucash', data: load('Finance_2026.gnucash') },
-  ];
-});
 
 let db: BudgetDb;
 let counter = 0;
@@ -64,7 +57,11 @@ afterEach(async () => {
   resetContext();
 });
 
-describe('round trip on the real ledger', () => {
+describe.skipIf(!hasGnuCashFixtures)('round trip on the real ledger', () => {
+  beforeAll(() => {
+    INPUTS = gnuCashInputs();
+  });
+
   it('restores an identical ledger into a fresh database', async () => {
     const report = await importGnuCashFiles(INPUTS, { database: db });
     expect(report.transactions.imported).toBe(1875);
@@ -126,7 +123,11 @@ describe('round trip on the real ledger', () => {
   });
 });
 
-describe('merge mode', () => {
+describe.skipIf(!hasGnuCashFixtures)('merge mode', () => {
+  beforeAll(() => {
+    INPUTS = gnuCashInputs();
+  });
+
   it('keeps the newer row on both sides', async () => {
     await importGnuCashFiles(INPUTS, { database: db });
     const backup = await exportBackup(db);
@@ -260,7 +261,9 @@ describe('fingerprint', () => {
     expect(stableStringify({ b: 1, a: { d: 2, c: 3 } })).toBe('{"a":{"c":3,"d":2},"b":1}');
   });
 
-  it('matches a database read against itself', async () => {
+  // The only case here that needs the real ledger; the three above are pure.
+  it.skipIf(!hasGnuCashFixtures)('matches a database read against itself', async () => {
+    INPUTS = gnuCashInputs();
     await importGnuCashFiles(INPUTS, { database: db });
     expect(ledgerFingerprint(await readAllTables(db))).toBe(await fingerprintDb(db));
   });

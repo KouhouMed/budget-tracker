@@ -1,16 +1,16 @@
 /**
  * @vitest-environment jsdom
  *
- * Runs against the two real GnuCash files in the project root. The bytes are
- * read from disk with Node fs and then fed through exactly the same
+ * Runs against two real GnuCash files. They are the maintainer's private
+ * ledgers, are not in the repository, and every suite that needs them skips
+ * itself when they are absent — drop your own `Finance_2025.xac` and
+ * `Finance_2026.gnucash` in the project root to run them. The bytes are read
+ * from disk with Node fs and then fed through exactly the same
  * `DecompressionStream` + `DOMParser` path the browser uses — no Node-only
  * shortcut, or the test would not be testing the shipped importer.
  */
 
 import 'fake-indexeddb/auto';
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { dirname, resolve } from 'node:path';
 import { describe, it, expect, beforeAll, beforeEach, afterEach } from 'vitest';
 
 import { sumValues } from '@/domain/balance';
@@ -23,35 +23,28 @@ import { createTransactionsRepository, createSplitsRepository } from '@/db/repos
 import { createOutboxRepository } from '@/db/repositories/local';
 import { createPricesRepository } from '@/db/repositories/prices';
 import { createCommoditiesRepository } from '@/db/repositories/commodities';
+import { gnuCashInputs, hasGnuCashFixtures, loadFixture } from '@/test/fixtures';
 
 import { decodeXmlText, isGzip, readGnuCashFile, repairMojibake } from './decode';
 import { parseGnuCashXml, parseGncTimestamp, type GncBook } from './parse';
 import { amountToMinor, mapAccountType, mergeBooks, ImportMappingError } from './map';
 import { analyzeGnuCashFiles, importGnuCashFiles, type GnuCashInput } from './import';
 
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
-const FILE_2025 = resolve(ROOT, 'Finance_2025.xac');
-const FILE_2026 = resolve(ROOT, 'Finance_2026.gnucash');
+/**
+ * Filled by a `beforeAll` inside each suite that needs it — never at module
+ * scope, or collection would throw before `skipIf` could skip the suite.
+ */
+let INPUTS: GnuCashInput[];
 
-function load(path: string): Uint8Array {
-  const buf = readFileSync(path);
-  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-}
-
-const INPUTS: GnuCashInput[] = [
-  { name: 'Finance_2025.xac', data: load(FILE_2025) },
-  { name: 'Finance_2026.gnucash', data: load(FILE_2026) },
-];
-
-describe('decode', () => {
+describe.skipIf(!hasGnuCashFixtures)('decode', () => {
   it('detects the gzip header on both real files', () => {
-    expect(isGzip(load(FILE_2025))).toBe(true);
-    expect(isGzip(load(FILE_2026))).toBe(true);
+    expect(isGzip(loadFixture('Finance_2025.xac'))).toBe(true);
+    expect(isGzip(loadFixture('Finance_2026.gnucash'))).toBe(true);
     expect(isGzip(new Uint8Array([0x3c, 0x3f]))).toBe(false);
   });
 
   it('gunzips and decodes to XML', async () => {
-    const { xml, gzipped, bytes } = await readGnuCashFile(load(FILE_2025));
+    const { xml, gzipped, bytes } = await readGnuCashFile(loadFixture('Finance_2025.xac'));
     expect(gzipped).toBe(true);
     expect(bytes).toBeGreaterThan(0);
     expect(xml.startsWith('<?xml')).toBe(true);
@@ -59,7 +52,7 @@ describe('decode', () => {
   });
 
   it('reads a plain (non-gzipped) file too', async () => {
-    const { xml } = await readGnuCashFile(load(FILE_2025));
+    const { xml } = await readGnuCashFile(loadFixture('Finance_2025.xac'));
     const plain = new TextEncoder().encode(xml);
     const result = await readGnuCashFile(plain);
     expect(result.gzipped).toBe(false);
@@ -67,7 +60,7 @@ describe('decode', () => {
   });
 
   it('decodes accented account names correctly', async () => {
-    const { xml } = await readGnuCashFile(load(FILE_2025));
+    const { xml } = await readGnuCashFile(loadFixture('Finance_2025.xac'));
     expect(xml).toContain('Dépenses Maroc');
     // The mangled forms must not survive into the parsed text.
     expect(xml).not.toContain('DÃ©penses');
@@ -105,13 +98,13 @@ describe('repairMojibake', () => {
   });
 });
 
-describe('parse', () => {
+describe.skipIf(!hasGnuCashFixtures)('parse', () => {
   let book2025: GncBook;
   let book2026: GncBook;
 
   beforeAll(async () => {
-    book2025 = parseGnuCashXml((await readGnuCashFile(load(FILE_2025))).xml);
-    book2026 = parseGnuCashXml((await readGnuCashFile(load(FILE_2026))).xml);
+    book2025 = parseGnuCashXml((await readGnuCashFile(loadFixture('Finance_2025.xac'))).xml);
+    book2026 = parseGnuCashXml((await readGnuCashFile(loadFixture('Finance_2026.gnucash'))).xml);
   });
 
   it('parses exactly the number of records the file declares', () => {
@@ -229,10 +222,11 @@ describe('account type mapping', () => {
   });
 });
 
-describe('merging both real files into one ledger', () => {
+describe.skipIf(!hasGnuCashFixtures)('merging both real files into one ledger', () => {
   let analysis: Awaited<ReturnType<typeof analyzeGnuCashFiles>>;
 
   beforeAll(async () => {
+    INPUTS = gnuCashInputs();
     analysis = await analyzeGnuCashFiles(INPUTS);
   });
 
@@ -385,9 +379,13 @@ describe('merging both real files into one ledger', () => {
   });
 });
 
-describe('importing into the database', () => {
+describe.skipIf(!hasGnuCashFixtures)('importing into the database', () => {
   let db: BudgetDb;
   let counter = 0;
+
+  beforeAll(() => {
+    INPUTS = gnuCashInputs();
+  });
 
   beforeEach(async () => {
     db = createDb(`import-test-${Date.now()}-${counter++}`);
@@ -524,7 +522,11 @@ describe('importing into the database', () => {
   }, 180_000);
 });
 
-describe('dry run', () => {
+describe.skipIf(!hasGnuCashFixtures)('dry run', () => {
+  beforeAll(() => {
+    INPUTS = gnuCashInputs();
+  });
+
   it('reports without writing anything', async () => {
     const db = createDb(`dry-run-${Date.now()}`);
     await db.open();

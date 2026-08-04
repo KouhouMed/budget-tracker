@@ -6,9 +6,11 @@
  * The account tree, the balance sheet and the dashboard headline all answer
  * "what is this worth in euros today". They read the same ledger and they must
  * print the same figure — not a figure that agrees to within a rounding error,
- * the same figure. This test holds them to that against the user's real
+ * the same figure. This test holds them to that against the maintainer's real
  * GnuCash files, because the disagreement it was written for was invisible in
- * synthetic data: it needs a real MAD account with 233 splits behind it.
+ * synthetic data: it needs a real MAD account with 233 splits behind it. Those
+ * files are private and are not in the repository, so the suite skips itself
+ * when they are absent.
  *
  * The arithmetic that makes it pass is documented in `domain/fx.ts`
  * (`convertMany`): rounding does not distribute over addition, so conversion
@@ -20,9 +22,6 @@
  */
 
 import 'fake-indexeddb/auto';
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { dirname, resolve } from 'node:path';
 import { describe, it, expect, beforeAll } from 'vitest';
 
 import { buildTree, fullNameIndex, indexById } from '@/domain/accounts';
@@ -43,9 +42,7 @@ import { mergeBooks, type MergedLedger } from '@/features/import/gnucash/map';
 import { ACCOUNT_GROUPS, groupTree } from '@/features/ledger/groups';
 import { buildSummary } from '@/features/dashboard/summary';
 import type { LedgerPrice, LedgerSnapshot } from '@/features/ledger/LedgerContext';
-
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
-const FILES = ['Finance_2025.xac', 'Finance_2026.gnucash'];
+import { GNUCASH_FIXTURES, hasGnuCashFixtures, loadFixture } from '@/test/fixtures';
 
 /**
  * Fixed, so the test does not change its mind at midnight. Later than every
@@ -62,9 +59,8 @@ const meta = { user_id: '', updated_at: '', deleted_at: null } as const;
 
 async function loadLedger(): Promise<MergedLedger> {
   const books = [];
-  for (const name of FILES) {
-    const buf = readFileSync(resolve(ROOT, name));
-    const { xml } = await readGnuCashFile(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
+  for (const name of GNUCASH_FIXTURES) {
+    const { xml } = await readGnuCashFile(loadFixture(name));
     books.push(parseGnuCashXml(xml));
   }
   return mergeBooks(books);
@@ -217,7 +213,7 @@ function balanceSheetNetWorth(ledger: LedgerSnapshot): Minor {
   return balanceSheet(rows, ledger.accounts, amountSelector('current'), AS_OF).net;
 }
 
-describe('cross-screen consistency (real ledger, current rates)', () => {
+describe.skipIf(!hasGnuCashFixtures)('cross-screen consistency (real ledger, current rates)', () => {
   let ledger: LedgerSnapshot;
 
   beforeAll(async () => {

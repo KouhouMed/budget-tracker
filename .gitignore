@@ -20,3 +20,8 @@ coverage
 .vite
 .playwright-mcp
 test-results
+
+# private ledger fixtures — real financial data, never commit
+*.gnucash
+*.xac
+Finance_*
