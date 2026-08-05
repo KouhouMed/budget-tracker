@@ -58,13 +58,27 @@ npx wrangler pages deploy dist
 
 ### Vercel
 
+Three commands, and `npm run build` is not one of them:
+
 ```sh
-npm run build
+npx vercel pull --yes --environment=production
+npx vercel build --prod
 npx vercel deploy --prebuilt --prod
 ```
 
-`--prebuilt` uploads `dist/` as-is rather than rebuilding in the cloud, which
-is what keeps your env vars out of the host's settings.
+`--prebuilt` uploads `.vercel/output/`, which only `vercel build` produces.
+`npm run build` writes `dist/`, so pairing the two fails with *"no prebuilt
+output found in `.vercel/output`"*. `vercel build` runs the normal build for
+you and then rewrites the result into Vercel's own output layout.
+
+`vercel pull` fetches the project settings that build needs. It also writes
+`.vercel/.env.production.local` — which is why `.vercel` is gitignored.
+
+Building locally is what bakes your `.env.local` values in. A **cloud** build —
+a git push, or a plain `vercel deploy --prod` — has no `VITE_SUPABASE_*` unless
+you add them to the project's environment variables, and sync then silently
+falls back to local-only. Prebuilt is the flow that keeps sync working without
+putting the key in Vercel's settings.
 
 All three are free for this, serve HTTPS automatically, and honour the SPA
 rewrite (`public/_redirects` for Netlify and Cloudflare, `vercel.json` for
@@ -107,3 +121,28 @@ visitor sees an empty local ledger and nothing of yours. If you would rather it
 not be publicly reachable at all, put the host's access protection in front of
 it (Netlify password protection, Cloudflare Access, Vercel deployment
 protection).
+
+### An unguessable URL on Vercel
+
+With deployment protection on, Vercel's generated URLs
+(`<project>-<hash>-<team>.vercel.app`) already answer `302` to Vercel's own SSO
+login. The only publicly reachable address is whatever domain you attach
+yourself — so attach a random one rather than the project's name:
+
+```sh
+npx vercel domains add bt-<random>.vercel.app <project-name>
+npx vercel alias rm <old-name>.vercel.app
+```
+
+**Use `domains add`, not `alias set`.** They look interchangeable and are not:
+`alias set` creates a *deployment alias*, which inherits deployment protection
+and answers `302` like the generated URLs. `domains add` registers a *project
+production domain*, which the `all_except_custom_domains` protection setting
+exempts, and which auto-follows every later `--prod` deploy without re-aliasing.
+
+Changing the URL changes the origin, and IndexedDB is scoped to the origin. An
+installed PWA on the old address stops working, and the local ledger there is
+stranded — sync before you switch, then sign in on the new URL to pull it back.
+
+This is obscurity, not access control. Row-level security is still the thing
+protecting the data; an unguessable URL only keeps the app out of casual reach.
