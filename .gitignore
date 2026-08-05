@@ -29,3 +29,4 @@ test-results
 *.gnucash
 *.xac
 Finance_*
+.vercel
