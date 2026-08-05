@@ -13,8 +13,10 @@
  *
  * A third rule repairs devices that have already diverged: a local row that
  * collides with a just-arrived server row on a *natural* key — the same
- * commodity code, or the same price pair, under a different id — is discarded,
- * along with its outbox entries. See `reconcileNaturalKeys` below.
+ * commodity code, the same price pair, or the same payee name, under a
+ * different id — is discarded, along with its outbox entries. Anything holding
+ * the loser's id is repointed at the winner first. See `reconcileNaturalKeys`
+ * below.
  */
 
 import { compare } from '@/domain/hlc';
@@ -22,13 +24,16 @@ import { sumValues } from '@/domain/balance';
 import type {
   ConflictLogEntry,
   HlcString,
+  Rule,
+  ScheduledTransaction,
   Split,
   SyncMeta,
   SyncedTable,
+  Transaction,
 } from '@/domain/types';
 import { SYNCED_TABLES } from '@/domain/types';
 import { db as defaultDb, type BudgetDb } from '@/db/db';
-import { writeRows, type RowWrite } from '@/db/repository';
+import { withEnvelope, writeRows, type RowWrite } from '@/db/repository';
 import { mergeRemoteStamp } from '@/db/context';
 import { createConflictLogRepository, createSyncStateRepository } from '@/db/repositories/local';
 import type { Row, SyncTransport } from './transport';
@@ -73,32 +78,35 @@ function isSyncRow(row: Row): row is Row & SyncMeta {
  * `supabase/migrations/0004_indexes.sql`). Two live rows in one of these tables
  * cannot share these values, whatever their ids say.
  *
- * **A table belongs here only if nothing references its rows by id.** The
- * reconciliation below discards a duplicate outright, so any id pointing at it
- * would be left dangling. Commodities qualify: they are referenced by *code*
- * (`Account.commodity`, annotated `FK commodities.code` in `domain/types.ts`).
- * Prices qualify too — `price_id` exists only as a transient field in
- * `domain/health.ts` and is never persisted as a reference.
- *
- * `payees` is deliberately absent even though `payees_user_name_uniq` can
- * deadlock a push exactly like the commodities index. Payees *are* referenced
- * by id — `Transaction.payee_id` (an FK in `0002_core_ledger.sql` and an
- * indexed Dexie column), `TransactionTemplate.payee_id` inside
- * `scheduled_transactions`, and `RuleActions.payee_id` inside `rules`. Dropping
- * a duplicate payee would first have to remap every one of those to the
- * surviving id, each remap needing a fresh HLC stamp and its own outbox entry;
- * that is a separate and much larger piece of work. Without it, discarding the
- * row would strand local transactions on a payee that no longer exists and get
- * them rejected by the server's FK — manufacturing a fresh instance of the very
+ * **A table belongs here only if nothing references its rows by id, or the
+ * reconciliation below remaps those references before discarding the loser.**
+ * A duplicate is dropped outright, so an id still pointing at it would be left
+ * dangling — and a local transaction stranded on a payee that no longer exists
+ * is rejected by the server's FK, manufacturing a fresh instance of the very
  * deadlock this code exists to cure.
  *
- * The consequence, stated plainly: a payee name collision still leaves a stuck
- * outbox entry and a standing error badge. It no longer starves the pull,
- * though — see `SyncEngine.runOnce` — so data keeps flowing inward.
+ * Nothing references the first category by id:
+ *
+ * - `commodities` — referenced by *code* (`Account.commodity`, annotated
+ *   `FK commodities.code` in `domain/types.ts`).
+ * - `prices` — `price_id` exists only as a transient field in
+ *   `domain/health.ts` and is never persisted as a reference.
+ *
+ * The second category has a remapper in `REFERENCE_REMAPPERS`:
+ *
+ * - `payees` — `Transaction.payee_id` (an FK in `0002_core_ledger.sql` and an
+ *   indexed Dexie column), `TransactionTemplate.payee_id` inside
+ *   `scheduled_transactions`, and `RuleActions.payee_id` inside `rules`.
+ *   `remapPayeeReferences` repoints all three at the winner, each rewrite
+ *   taking a fresh stamp and its own outbox entry, before the loser goes.
+ *
+ * Adding a table with id references but no remapper would dangle them. Add the
+ * remapper in the same change, or leave the table out.
  */
 const NATURAL_KEYS: Partial<Record<SyncedTable, string[]>> = {
   commodities: ['code'],
   prices: ['commodity', 'currency', 'date'],
+  payees: ['name'],
 };
 
 function naturalKeyOf(row: Row, columns: string[]): string | null {
@@ -112,17 +120,90 @@ function naturalKeyOf(row: Row, columns: string[]): string | null {
 }
 
 /**
+ * Repoint everything holding `from` at `to`, ahead of `from` being discarded.
+ *
+ * These are real local edits: they have to reach the server, so they take a
+ * fresh stamp and an outbox entry like any other write — no `preserveStamp`,
+ * no `skipOutbox`. Tombstoned rows are rewritten too; the server's FK does not
+ * stop applying to a row just because it is soft-deleted.
+ */
+async function remapPayeeReferences(
+  database: BudgetDb,
+  from: string,
+  to: string,
+): Promise<void> {
+  const writes: RowWrite[] = [];
+
+  const transactions = await database.transactions.where('payee_id').equals(from).toArray();
+  for (const row of transactions) {
+    writes.push({
+      table: 'transactions',
+      row: withEnvelope<Transaction>({ ...row, payee_id: to }, row),
+    });
+  }
+
+  const scheduled = await database.scheduled_transactions.toArray();
+  for (const row of scheduled) {
+    if (row.template?.payee_id !== from) continue;
+    writes.push({
+      table: 'scheduled_transactions',
+      row: withEnvelope<ScheduledTransaction>(
+        { ...row, template: { ...row.template, payee_id: to } },
+        row,
+      ),
+    });
+  }
+
+  const rules = await database.rules.toArray();
+  for (const row of rules) {
+    if (row.actions?.payee_id !== from) continue;
+    writes.push({
+      table: 'rules',
+      row: withEnvelope<Rule>({ ...row, actions: { ...row.actions, payee_id: to } }, row),
+    });
+  }
+
+  await writeRows(writes, {}, database);
+}
+
+/**
+ * Repairs the id references a discarded row leaves behind. A table in
+ * `NATURAL_KEYS` needs an entry here exactly when something points at its rows
+ * by id — see the comment on that map.
+ */
+const REFERENCE_REMAPPERS: Partial<
+  Record<SyncedTable, (database: BudgetDb, from: string, to: string) => Promise<void>>
+> = {
+  payees: remapPayeeReferences,
+};
+
+/**
+ * Tables whose discarded row is a lost update and belongs in `conflict_log`.
+ *
+ * A payee is user-authored: the loser may carry `notes` or a
+ * `default_account_id` the winner does not, and dropping it destroys them.
+ * Commodities and prices are absent because a seed row is identical by
+ * construction — there is nothing to lose, and logging it would be pure noise.
+ */
+const LOGGED_DISCARDS: Partial<Record<SyncedTable, true>> = {
+  payees: true,
+};
+
+/**
  * Drop device-local rows that a just-arrived server row has out-competed on a
  * natural key.
  *
  * This is the repair path for installs that already diverged — two devices that
- * seeded independently and ended up holding the same commodity code under
- * different ids. The local row is **hard**-deleted rather than
- * tombstoned: the server has never seen it, so there is nothing to tombstone,
- * and a tombstone would only push junk. Its outbox entries go with it — that
- * poisoned entry is exactly what was failing the upsert and starving the pull.
+ * seeded independently and ended up holding the same commodity code, or two
+ * that each typed the same payee name, under different ids. The local row is
+ * **hard**-deleted rather than tombstoned: the server has never seen it, so
+ * there is nothing to tombstone, and a tombstone would only push junk. Its
+ * outbox entries go with it — that poisoned entry is exactly what was failing
+ * the upsert and starving the pull.
  *
- * Not a lost update, so nothing goes to `conflict_log`.
+ * **Remap first, discard second, never the reverse.** If the run is interrupted
+ * between the two, a lingering duplicate payee is harmless and the next pull
+ * retries it; a transaction pointing at a payee that no longer exists is not.
  */
 async function reconcileNaturalKeys(
   database: BudgetDb,
@@ -133,47 +214,63 @@ async function reconcileNaturalKeys(
   );
   if (candidates.length === 0) return 0;
 
+  const conflictLog = createConflictLogRepository(database);
   const tables = [...new Set(candidates.map((c) => c.table))];
   let deduped = 0;
 
-  await database.transaction(
-    'rw',
-    [...tables.map((t) => database.table(t)), database.outbox],
-    async () => {
-      for (const table of tables) {
-        const columns = NATURAL_KEYS[table] as string[];
-        const wanted = new Map<string, string>();
-        for (const c of candidates) {
-          if (c.table !== table) continue;
-          const key = naturalKeyOf(c.row, columns);
-          if (key !== null) wanted.set(key, c.row.id);
-        }
-        if (wanted.size === 0) continue;
+  for (const table of tables) {
+    const columns = NATURAL_KEYS[table] as string[];
+    const wanted = new Map<string, Row & SyncMeta>();
+    for (const c of candidates) {
+      if (c.table !== table) continue;
+      const key = naturalKeyOf(c.row, columns);
+      if (key !== null) wanted.set(key, c.row);
+    }
+    if (wanted.size === 0) continue;
 
-        const locals = (await database.table(table).toArray()) as Array<Row & SyncMeta>;
-        const doomed = locals.filter((local) => {
-          if (local.deleted_at !== null) return false;
-          const key = naturalKeyOf(local, columns);
-          if (key === null) return false;
-          const winner = wanted.get(key);
-          return winner !== undefined && winner !== local.id;
-        });
-        if (doomed.length === 0) continue;
+    const locals = (await database.table(table).toArray()) as Array<Row & SyncMeta>;
+    const doomed: Array<{ local: Row & SyncMeta; winner: Row & SyncMeta }> = [];
+    for (const local of locals) {
+      if (local.deleted_at !== null) continue;
+      const key = naturalKeyOf(local, columns);
+      if (key === null) continue;
+      const winner = wanted.get(key);
+      if (winner === undefined || winner.id === local.id) continue;
+      doomed.push({ local, winner });
+    }
+    if (doomed.length === 0) continue;
 
-        const doomedIds = new Set(doomed.map((d) => d.id));
-        await database.table(table).bulkDelete([...doomedIds]);
+    const remap = REFERENCE_REMAPPERS[table];
+    if (remap) {
+      for (const { local, winner } of doomed) await remap(database, local.id, winner.id);
+    }
 
-        const entries = await database.outbox.where('table').equals(table).toArray();
-        const seqs = entries
-          .filter((e) => doomedIds.has(e.row_id))
-          .map((e) => e.seq)
-          .filter((seq): seq is number => typeof seq === 'number');
-        if (seqs.length > 0) await database.outbox.bulkDelete(seqs);
+    if (LOGGED_DISCARDS[table]) {
+      await conflictLog.recordMany(
+        doomed.map(({ local, winner }) => ({
+          table,
+          row_id: local.id,
+          local,
+          remote: winner,
+          winner: 'remote' as const,
+        })),
+      );
+    }
 
-        deduped += doomed.length;
-      }
-    },
-  );
+    const doomedIds = new Set(doomed.map((d) => d.local.id));
+    await database.transaction('rw', [database.table(table), database.outbox], async () => {
+      await database.table(table).bulkDelete([...doomedIds]);
+
+      const entries = await database.outbox.where('table').equals(table).toArray();
+      const seqs = entries
+        .filter((e) => doomedIds.has(e.row_id))
+        .map((e) => e.seq)
+        .filter((seq): seq is number => typeof seq === 'number');
+      if (seqs.length > 0) await database.outbox.bulkDelete(seqs);
+    });
+
+    deduped += doomed.length;
+  }
 
   return deduped;
 }

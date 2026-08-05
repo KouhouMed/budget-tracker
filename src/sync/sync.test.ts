@@ -10,6 +10,10 @@ import { createCommoditiesRepository } from '@/db/repositories/commodities';
 import { createTransactionsRepository, createSplitsRepository } from '@/db/repositories/ledger';
 import { createConflictLogRepository, createOutboxRepository, createSyncStateRepository } from '@/db/repositories/local';
 import { createPayeesRepository } from '@/db/repositories/payees';
+import {
+  createRulesRepository,
+  createScheduledTransactionsRepository,
+} from '@/db/repositories/planning';
 import { seedIfEmpty } from '@/db/seed';
 
 import { push } from './push';
@@ -831,22 +835,22 @@ describe('multi-device onboarding', () => {
     expect(queued.map((e) => e.row_id).sort()).toEqual([]);
   });
 
-  it('leaves a duplicate payee alone — payees are referenced by id', async () => {
-    // Intentional, not an oversight. `transactions.payee_id`,
-    // `TransactionTemplate.payee_id` and `RuleActions.payee_id` all hold payee
-    // ids, so discarding the local row would dangle every one of them and get
-    // the transaction rejected by the server's FK. Do not "fix" this by adding
-    // `payees` to NATURAL_KEYS — see the comment on that map in pull.ts.
-    const payees = createPayeesRepository(db);
-    await payees.put({
-      id: 'local-payee',
+  // A duplicate payee is dropped like any other natural-key collision, but only
+  // after everything holding its id has been repointed at the winner — remap
+  // first, discard second. See `reconcileNaturalKeys` in pull.ts.
+
+  const seedLocalPayee = async (id: string) => {
+    await createPayeesRepository(db).put({
+      id,
       name: 'Carrefour',
       default_account_id: null,
       notes: null,
     });
+  };
 
+  const seedRemotePayee = (id: string) => {
     transport.seed('payees', {
-      id: 'remote-payee',
+      id,
       user_id: 'user-1',
       updated_at: '2026-01-01T00:00:00.000Z|00001|other',
       deleted_at: null,
@@ -854,18 +858,157 @@ describe('multi-device onboarding', () => {
       default_account_id: null,
       notes: null,
     });
+  };
+
+  /** Outbox entries for one table, oldest first. */
+  const queuedFor = async (table: SyncedTable) =>
+    (await db.outbox.where('table').equals(table).toArray()).sort(
+      (a, b) => (a.seq ?? 0) - (b.seq ?? 0),
+    );
+
+  it('remaps a transaction onto the surviving payee before discarding the duplicate', async () => {
+    await seedLocalPayee('local-payee');
+    const saved = await createTransactionsRepository(db).save(
+      { ...draftTx(), payee_id: 'local-payee' },
+      [draftSplit('bank', -4000), draftSplit('food', 4000)],
+    );
+    seedRemotePayee('remote-payee');
 
     const result = await pull(transport, { database: db });
 
+    expect(result.deduped).toBe(1);
+
+    // The reference moved before the row it pointed at went away.
+    const moved = await createTransactionsRepository(db).get(saved.transaction.id);
+    expect(moved?.payee_id).toBe('remote-payee');
+
+    // The winner survives; the loser is gone outright, outbox entry included.
+    const payees = createPayeesRepository(db);
+    expect((await payees.getAllRaw()).map((r) => r.id)).toEqual(['remote-payee']);
+    expect(await queuedFor('payees')).toEqual([]);
+
+    // ...and the remap is queued for the server, or it would only ever be local.
+    const queued = await queuedFor('transactions');
+    expect(queued.at(-1)?.row_id).toBe(saved.transaction.id);
+    expect(queued.at(-1)?.payload['payee_id']).toBe('remote-payee');
+  });
+
+  it('remaps a scheduled transaction template, leaving the rest of it intact', async () => {
+    await seedLocalPayee('local-payee');
+    const template = {
+      description: 'Weekly shop',
+      currency: 'EUR',
+      num: null,
+      notes: 'every Saturday',
+      payee_id: 'local-payee',
+      tags: ['groceries'],
+      splits: [
+        { account_id: 'bank', value_minor: -4000, quantity_minor: -4000, memo: null },
+        { account_id: 'food', value_minor: 4000, quantity_minor: 4000, memo: null },
+      ],
+    };
+    const scheduled = createScheduledTransactionsRepository(db);
+    await scheduled.put({
+      id: 'sched-1',
+      name: 'Weekly shop',
+      template,
+      rrule: 'FREQ=WEEKLY',
+      start_date: '2026-01-03',
+      end_date: null,
+      last_created: null,
+      auto_create: true,
+      advance_days: 0,
+      estimate_from_history: false,
+    });
+    seedRemotePayee('remote-payee');
+
+    const result = await pull(transport, { database: db });
+
+    expect(result.deduped).toBe(1);
+
+    const moved = await scheduled.get('sched-1');
+    expect(moved?.template).toEqual({ ...template, payee_id: 'remote-payee' });
+    expect(moved?.rrule).toBe('FREQ=WEEKLY');
+
+    const queued = await queuedFor('scheduled_transactions');
+    expect(queued.at(-1)?.row_id).toBe('sched-1');
+  });
+
+  it('remaps a rule action, leaving the rest of it intact', async () => {
+    await seedLocalPayee('local-payee');
+    const actions = {
+      account_id: 'food',
+      payee_id: 'local-payee',
+      tags: ['groceries'],
+      memo: 'weekly shop',
+    };
+    const rules = createRulesRepository(db);
+    await rules.put({
+      id: 'rule-1',
+      name: 'Carrefour',
+      priority: 10,
+      conditions: [{ field: 'description' as const, op: 'contains' as const, value: 'CARREFOUR' }],
+      actions,
+      enabled: true,
+    });
+    seedRemotePayee('remote-payee');
+
+    const result = await pull(transport, { database: db });
+
+    expect(result.deduped).toBe(1);
+
+    const moved = await rules.get('rule-1');
+    expect(moved?.actions).toEqual({ ...actions, payee_id: 'remote-payee' });
+    expect(moved?.conditions).toHaveLength(1);
+
+    const queued = await queuedFor('rules');
+    expect(queued.at(-1)?.row_id).toBe('rule-1');
+  });
+
+  it('records the discarded payee — it may carry fields the winner does not', async () => {
+    await createPayeesRepository(db).put({
+      id: 'local-payee',
+      name: 'Carrefour',
+      default_account_id: 'food',
+      notes: 'the one on the corner',
+    });
+    seedRemotePayee('remote-payee');
+
+    await pull(transport, { database: db });
+
+    const logged = (await createConflictLogRepository(db).recent()).filter(
+      (e) => e.table === 'payees',
+    );
+    expect(logged).toHaveLength(1);
+    expect(logged[0]?.row_id).toBe('local-payee');
+    expect(logged[0]?.winner).toBe('remote');
+    expect(logged[0]?.local['notes']).toBe('the one on the corner');
+    expect(logged[0]?.remote['id']).toBe('remote-payee');
+  });
+
+  it('leaves a matching payee id alone — only a different id is a duplicate', async () => {
+    await seedLocalPayee('shared-payee');
+    const saved = await createTransactionsRepository(db).save(
+      { ...draftTx(), payee_id: 'shared-payee' },
+      [draftSplit('bank', -4000), draftSplit('food', 4000)],
+    );
+    seedRemotePayee('shared-payee');
+
+    const before = await queuedFor('transactions');
+    const result = await pull(transport, { database: db });
+
     expect(result.deduped).toBe(0);
+    expect(await createPayeesRepository(db).count()).toBe(1);
 
-    // Both rows survive, and the local one is still queued for its (doomed)
-    // push — a stuck outbox entry is the accepted cost of not dangling FKs.
-    const rows = await payees.getAll();
-    expect(rows.map((r) => r.id).sort()).toEqual(['local-payee', 'remote-payee']);
+    // No remap: the reference still points where it did, and nothing new queued.
+    const untouched = await createTransactionsRepository(db).get(saved.transaction.id);
+    expect(untouched?.payee_id).toBe('shared-payee');
+    expect(await queuedFor('transactions')).toHaveLength(before.length);
 
-    const queued = await db.outbox.where('table').equals('payees').toArray();
-    expect(queued.map((e) => e.row_id)).toEqual(['local-payee']);
+    // Nothing was discarded: the only logged conflict is the ordinary merge of
+    // the same row arriving from the server, where local and remote share an id.
+    const logged = await createConflictLogRepository(db).recent();
+    expect(logged.every((e) => e.local['id'] === e.remote['id'])).toBe(true);
   });
 
   it('leaves a matching id alone — only a different id is a duplicate', async () => {
