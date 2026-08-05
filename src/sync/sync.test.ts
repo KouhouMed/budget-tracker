@@ -6,8 +6,11 @@ import { SYNCED_TABLES, type SyncedTable } from '@/domain/types';
 import { createDb, type BudgetDb } from '@/db/db';
 import { initContext, resetContext } from '@/db/context';
 import { createAccountsRepository } from '@/db/repositories/accounts';
+import { createCommoditiesRepository } from '@/db/repositories/commodities';
 import { createTransactionsRepository, createSplitsRepository } from '@/db/repositories/ledger';
 import { createConflictLogRepository, createOutboxRepository, createSyncStateRepository } from '@/db/repositories/local';
+import { createPayeesRepository } from '@/db/repositories/payees';
+import { seedIfEmpty } from '@/db/seed';
 
 import { push } from './push';
 import { pull } from './pull';
@@ -628,5 +631,167 @@ describe('SyncEngine', () => {
     const stop = engine.start();
     expect(() => stop()).not.toThrow();
     expect(() => engine.stop()).not.toThrow();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A second device joining an account that already has data.
+// ---------------------------------------------------------------------------
+
+describe('multi-device onboarding', () => {
+  const remoteCommodity = (id: string, code: string, name: string): Row => ({
+    id,
+    user_id: 'user-1',
+    updated_at: '2026-01-01T00:00:00.000Z|00001|other',
+    deleted_at: null,
+    code,
+    name,
+    kind: 'currency',
+    fraction: 100,
+    symbol: code === 'EUR' ? '€' : 'DH',
+    quote_source: null,
+  });
+
+  const localCommodity = (id: string, code: string, name: string) => ({
+    id,
+    code,
+    name,
+    kind: 'currency' as const,
+    fraction: 100,
+    symbol: code === 'EUR' ? '€' : 'DH',
+    quote_source: null,
+  });
+
+  it('pulls even when the push fails, so a poisoned outbox cannot starve the device', async () => {
+    // Something local the server will reject, forever.
+    await createAccountsRepository(db).put(account('Food'));
+    transport.failNextUpsert = 'duplicate key value violates unique constraint';
+
+    transport.seed('accounts', {
+      id: 'remote-a',
+      user_id: 'user-1',
+      updated_at: '2026-01-01T00:00:00.000Z|00001|other',
+      deleted_at: null,
+      parent_id: null,
+      name: 'From the other device',
+      type: 'EXPENSE',
+      commodity: 'EUR',
+      code: null,
+      description: null,
+      notes: null,
+      placeholder: false,
+      hidden: false,
+      color: null,
+      icon: null,
+      sort_order: 0,
+      closed: false,
+      legacy_id: null,
+    });
+
+    const engine = new SyncEngine({ database: db, transport });
+    await expect(engine.syncNow()).rejects.toThrow('duplicate key value');
+
+    // The failure is reported...
+    const state = useSyncStore.getState();
+    expect(state.status).toBe('error');
+    expect(state.pendingCount).toBe(1);
+
+    // ...but the remote row still landed.
+    const pulled = await createAccountsRepository(db).get('remote-a');
+    expect(pulled?.name).toBe('From the other device');
+  });
+
+  it('discards local rows that collide with a server row on a natural key', async () => {
+    const commodities = createCommoditiesRepository(db);
+    await commodities.put(localCommodity('local-eur', 'EUR', 'Euro'));
+    await commodities.put(localCommodity('local-mad', 'MAD', 'Moroccan Dirham'));
+
+    // The account already has EUR and MAD, under the other device's ids.
+    transport.seed('commodities', remoteCommodity('remote-eur', 'EUR', 'Euro'));
+    transport.seed('commodities', remoteCommodity('remote-mad', 'MAD', 'Moroccan Dirham'));
+
+    const result = await pull(transport, { database: db });
+
+    expect(result.deduped).toBe(2);
+
+    const rows = await commodities.getAll();
+    expect(rows.map((r) => r.code).sort()).toEqual(['EUR', 'MAD']);
+    expect(rows.map((r) => r.id).sort()).toEqual(['remote-eur', 'remote-mad']);
+
+    // The discarded rows are gone outright — not tombstoned, not queued.
+    expect(await commodities.getAllRaw()).toHaveLength(2);
+    const queued = await db.outbox.where('table').equals('commodities').toArray();
+    expect(queued.map((e) => e.row_id).sort()).toEqual([]);
+  });
+
+  it('leaves a duplicate payee alone — payees are referenced by id', async () => {
+    // Intentional, not an oversight. `transactions.payee_id`,
+    // `TransactionTemplate.payee_id` and `RuleActions.payee_id` all hold payee
+    // ids, so discarding the local row would dangle every one of them and get
+    // the transaction rejected by the server's FK. Do not "fix" this by adding
+    // `payees` to NATURAL_KEYS — see the comment on that map in pull.ts.
+    const payees = createPayeesRepository(db);
+    await payees.put({
+      id: 'local-payee',
+      name: 'Carrefour',
+      default_account_id: null,
+      notes: null,
+    });
+
+    transport.seed('payees', {
+      id: 'remote-payee',
+      user_id: 'user-1',
+      updated_at: '2026-01-01T00:00:00.000Z|00001|other',
+      deleted_at: null,
+      name: 'Carrefour',
+      default_account_id: null,
+      notes: null,
+    });
+
+    const result = await pull(transport, { database: db });
+
+    expect(result.deduped).toBe(0);
+
+    // Both rows survive, and the local one is still queued for its (doomed)
+    // push — a stuck outbox entry is the accepted cost of not dangling FKs.
+    const rows = await payees.getAll();
+    expect(rows.map((r) => r.id).sort()).toEqual(['local-payee', 'remote-payee']);
+
+    const queued = await db.outbox.where('table').equals('payees').toArray();
+    expect(queued.map((e) => e.row_id)).toEqual(['local-payee']);
+  });
+
+  it('leaves a matching id alone — only a different id is a duplicate', async () => {
+    const commodities = createCommoditiesRepository(db);
+    await commodities.put(localCommodity('shared-eur', 'EUR', 'Euro'));
+
+    transport.seed('commodities', remoteCommodity('shared-eur', 'EUR', 'Euro'));
+
+    const result = await pull(transport, { database: db });
+
+    expect(result.deduped).toBe(0);
+    expect(await commodities.count()).toBe(1);
+  });
+
+  it('seeds identical commodity ids on every device', async () => {
+    const first = await seedIfEmpty(db);
+    expect(first.commoditiesCreated).toEqual(['EUR', 'MAD']);
+
+    const dbB = createDb(`sync-seed-b-${Date.now()}`);
+    await dbB.open();
+    resetContext();
+    await initContext(dbB);
+    await seedIfEmpty(dbB);
+
+    const idsA = (await createCommoditiesRepository(db).getAll())
+      .map((r) => `${r.code}:${r.id}`)
+      .sort();
+    const idsB = (await createCommoditiesRepository(dbB).getAll())
+      .map((r) => `${r.code}:${r.id}`)
+      .sort();
+
+    expect(idsA).toEqual(idsB);
+
+    await dbB.delete();
   });
 });

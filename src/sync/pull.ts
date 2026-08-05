@@ -10,6 +10,11 @@
  *   outright rather than written.
  * - **The loser is recorded.** Anything overwritten goes to `conflict_log`, so
  *   a lost update is inspectable rather than silent.
+ *
+ * A third rule repairs devices that have already diverged: a local row that
+ * collides with a just-arrived server row on a *natural* key — the same
+ * commodity code, or the same price pair, under a different id — is discarded,
+ * along with its outbox entries. See `reconcileNaturalKeys` below.
  */
 
 import { compare } from '@/domain/hlc';
@@ -41,6 +46,8 @@ export interface PullResult {
   conflicts: number;
   /** Transactions rejected because the incoming split set did not balance. */
   rejectedUnbalanced: number;
+  /** Local rows discarded because a server row claimed their natural key. */
+  deduped: number;
   cursor: HlcString | null;
 }
 
@@ -51,6 +58,116 @@ const SIMPLE_TABLES: SyncedTable[] = SYNCED_TABLES.filter(
 
 function isSyncRow(row: Row): row is Row & SyncMeta {
   return typeof row['id'] === 'string' && typeof row['updated_at'] === 'string';
+}
+
+/**
+ * Columns that mirror the server's partial unique indexes (see
+ * `supabase/migrations/0004_indexes.sql`). Two live rows in one of these tables
+ * cannot share these values, whatever their ids say.
+ *
+ * **A table belongs here only if nothing references its rows by id.** The
+ * reconciliation below discards a duplicate outright, so any id pointing at it
+ * would be left dangling. Commodities qualify: they are referenced by *code*
+ * (`Account.commodity`, annotated `FK commodities.code` in `domain/types.ts`).
+ * Prices qualify too — `price_id` exists only as a transient field in
+ * `domain/health.ts` and is never persisted as a reference.
+ *
+ * `payees` is deliberately absent even though `payees_user_name_uniq` can
+ * deadlock a push exactly like the commodities index. Payees *are* referenced
+ * by id — `Transaction.payee_id` (an FK in `0002_core_ledger.sql` and an
+ * indexed Dexie column), `TransactionTemplate.payee_id` inside
+ * `scheduled_transactions`, and `RuleActions.payee_id` inside `rules`. Dropping
+ * a duplicate payee would first have to remap every one of those to the
+ * surviving id, each remap needing a fresh HLC stamp and its own outbox entry;
+ * that is a separate and much larger piece of work. Without it, discarding the
+ * row would strand local transactions on a payee that no longer exists and get
+ * them rejected by the server's FK — manufacturing a fresh instance of the very
+ * deadlock this code exists to cure.
+ *
+ * The consequence, stated plainly: a payee name collision still leaves a stuck
+ * outbox entry and a standing error badge. It no longer starves the pull,
+ * though — see `SyncEngine.runOnce` — so data keeps flowing inward.
+ */
+const NATURAL_KEYS: Partial<Record<SyncedTable, string[]>> = {
+  commodities: ['code'],
+  prices: ['commodity', 'currency', 'date'],
+};
+
+function naturalKeyOf(row: Row, columns: string[]): string | null {
+  const parts: string[] = [];
+  for (const column of columns) {
+    const value = row[column];
+    if (typeof value !== 'string') return null;
+    parts.push(value);
+  }
+  return JSON.stringify(parts);
+}
+
+/**
+ * Drop device-local rows that a just-arrived server row has out-competed on a
+ * natural key.
+ *
+ * This is the repair path for installs that already diverged — two devices that
+ * seeded independently and ended up holding the same commodity code under
+ * different ids. The local row is **hard**-deleted rather than
+ * tombstoned: the server has never seen it, so there is nothing to tombstone,
+ * and a tombstone would only push junk. Its outbox entries go with it — that
+ * poisoned entry is exactly what was failing the upsert and starving the pull.
+ *
+ * Not a lost update, so nothing goes to `conflict_log`.
+ */
+async function reconcileNaturalKeys(
+  database: BudgetDb,
+  remote: Array<{ table: SyncedTable; row: Row & SyncMeta }>,
+): Promise<number> {
+  const candidates = remote.filter(
+    (r) => NATURAL_KEYS[r.table] !== undefined && r.row.deleted_at === null,
+  );
+  if (candidates.length === 0) return 0;
+
+  const tables = [...new Set(candidates.map((c) => c.table))];
+  let deduped = 0;
+
+  await database.transaction(
+    'rw',
+    [...tables.map((t) => database.table(t)), database.outbox],
+    async () => {
+      for (const table of tables) {
+        const columns = NATURAL_KEYS[table] as string[];
+        const wanted = new Map<string, string>();
+        for (const c of candidates) {
+          if (c.table !== table) continue;
+          const key = naturalKeyOf(c.row, columns);
+          if (key !== null) wanted.set(key, c.row.id);
+        }
+        if (wanted.size === 0) continue;
+
+        const locals = (await database.table(table).toArray()) as Array<Row & SyncMeta>;
+        const doomed = locals.filter((local) => {
+          if (local.deleted_at !== null) return false;
+          const key = naturalKeyOf(local, columns);
+          if (key === null) return false;
+          const winner = wanted.get(key);
+          return winner !== undefined && winner !== local.id;
+        });
+        if (doomed.length === 0) continue;
+
+        const doomedIds = new Set(doomed.map((d) => d.id));
+        await database.table(table).bulkDelete([...doomedIds]);
+
+        const entries = await database.outbox.where('table').equals(table).toArray();
+        const seqs = entries
+          .filter((e) => doomedIds.has(e.row_id))
+          .map((e) => e.seq)
+          .filter((seq): seq is number => typeof seq === 'number');
+        if (seqs.length > 0) await database.outbox.bulkDelete(seqs);
+
+        deduped += doomed.length;
+      }
+    },
+  );
+
+  return deduped;
 }
 
 function advance(cursor: HlcString | null, candidate: string): HlcString {
@@ -74,6 +191,7 @@ export async function pull(
     skipped: 0,
     conflicts: 0,
     rejectedUnbalanced: 0,
+    deduped: 0,
     cursor: startCursor,
   };
 
@@ -82,6 +200,8 @@ export async function pull(
   let cursor = startCursor;
   const conflicts: Array<Omit<ConflictLogEntry, 'id' | 'resolved_at'>> = [];
   const writes: RowWrite[] = [];
+  /** Merged remote rows, kept for the natural-key reconciliation below. */
+  const merged: Array<{ table: SyncedTable; row: Row & SyncMeta }> = [];
 
   // Rows with an unpushed local edit. Overwriting one of these is a genuine
   // lost update and belongs in the conflict log; overwriting anything else is
@@ -132,6 +252,7 @@ export async function pull(
       }
 
       writes.push({ table, row: raw });
+      merged.push({ table, row: raw });
       result.applied++;
     }
   }
@@ -250,6 +371,7 @@ export async function pull(
   // stamping them locally would bounce them back and forth forever.
   await writeRows(writes, { skipOutbox: true }, database);
   await conflictLog.recordMany(conflicts);
+  result.deduped = await reconcileNaturalKeys(database, merged);
 
   if (cursor !== null && cursor !== startCursor) {
     await syncState.patch({ last_pull_cursor: cursor, last_synced_at: new Date().toISOString() });

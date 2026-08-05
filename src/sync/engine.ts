@@ -122,27 +122,47 @@ export class SyncEngine {
 
     store.setStatus('syncing');
 
+    // Push first: local work reaches the server before remote work can
+    // overwrite it, which keeps last-write-wins from discarding fresh edits.
+    //
+    // **The pull runs even when the push threw.** One poisoned outbox entry —
+    // a row the server keeps rejecting — must never leave this device unable to
+    // *receive* data. Push and pull fail independently; only the reporting is
+    // shared.
+    let pushResult = emptyPush();
+    let pushError: unknown = null;
     try {
-      // Push first: local work reaches the server before remote work can
-      // overwrite it, which keeps last-write-wins from discarding fresh edits.
-      const pushResult = await push(this.transport, { database: this.database, userId });
-      const pullResult = await pull(this.transport, { database: this.database });
-
-      const now = new Date().toISOString();
-      useSyncStore.getState().patch({
-        status: 'idle',
-        error: null,
-        lastSyncedAt: now,
-      });
-      await this.refreshCounts();
-
-      return { push: pushResult, pull: pullResult };
+      pushResult = await push(this.transport, { database: this.database, userId });
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      useSyncStore.getState().patch({ status: 'error', error: message });
-      await this.refreshCounts();
-      throw err;
+      pushError = err;
     }
+
+    let pullResult = emptyPull();
+    let pullError: unknown = null;
+    try {
+      pullResult = await pull(this.transport, { database: this.database });
+    } catch (err) {
+      pullError = err;
+    }
+
+    await this.refreshCounts();
+
+    if (pushError !== null || pullError !== null) {
+      // Prefer the push error: when both halves failed it is the upstream cause.
+      const failure = pushError !== null ? pushError : pullError;
+      const message = failure instanceof Error ? failure.message : String(failure);
+      useSyncStore.getState().patch({ status: 'error', error: message });
+      throw failure;
+    }
+
+    const now = new Date().toISOString();
+    useSyncStore.getState().patch({
+      status: 'idle',
+      error: null,
+      lastSyncedAt: now,
+    });
+
+    return { push: pushResult, pull: pullResult };
   }
 
   /** Wire up the triggers. Returns a disposer. */
@@ -206,7 +226,7 @@ function emptyPush(): PushResult {
 }
 
 function emptyPull(): PullResult {
-  return { applied: 0, skipped: 0, conflicts: 0, rejectedUnbalanced: 0, cursor: null };
+  return { applied: 0, skipped: 0, conflicts: 0, rejectedUnbalanced: 0, deduped: 0, cursor: null };
 }
 
 let engine: SyncEngine | null = null;
