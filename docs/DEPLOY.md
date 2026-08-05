@@ -30,9 +30,14 @@ Caveat: this install is bound to `localhost:4173`, so the app only works while
 
 ## Deploy once, install everywhere
 
-Build locally and upload the finished `dist/` folder. Building locally means
-your `.env.local` values are baked in, so there is nothing to configure on the
-host.
+The Supabase values are read at **build** time, not at run time — Vite inlines
+every `VITE_*` variable into the JavaScript it emits. So whoever runs the build
+needs them. Build on your own machine and `.env.local` supplies them and there
+is nothing to configure on the host; build in the cloud and the host's own
+environment variables are the only source there is.
+
+Getting that backwards is the one mistake worth guarding against, because it
+fails quietly: sync just never turns on.
 
 > Your Supabase **publishable** key ends up in the deployed JavaScript. That is
 > what it is for — it is public by design, and row-level security is what
@@ -58,7 +63,30 @@ npx wrangler pages deploy dist
 
 ### Vercel
 
-Three commands, and `npm run build` is not one of them:
+**Push to `master`.** That is the whole deploy.
+
+For that to produce a working app, the Supabase values have to live in Vercel,
+because a cloud build never sees your `.env.local`:
+
+```sh
+npx vercel env add VITE_SUPABASE_URL production
+npx vercel env add VITE_SUPABASE_ANON_KEY production
+```
+
+Repeat for `preview` and `development` if you want branch deploys to sync too.
+`npx vercel env ls` shows what is set. This is the publishable key — public by
+design, row-level security is the boundary — so Vercel's settings are a fine
+place for it. A *secret* key still must never go anywhere near a build.
+
+**Skip this and the failure is silent.** The build succeeds, the app loads,
+every device reports *Local only*, and writes pile up unsynced in the outbox
+with no error anywhere. Nothing is lost, but nothing leaves the device either,
+and it looks exactly like a working install until you notice the pending count.
+
+#### Deploying by hand instead
+
+Only needed to ship something that is not committed — a hotfix you want live
+before it is merged:
 
 ```sh
 npx vercel pull --yes --environment=production
@@ -69,16 +97,14 @@ npx vercel deploy --prebuilt --prod
 `--prebuilt` uploads `.vercel/output/`, which only `vercel build` produces.
 `npm run build` writes `dist/`, so pairing the two fails with *"no prebuilt
 output found in `.vercel/output`"*. `vercel build` runs the normal build for
-you and then rewrites the result into Vercel's own output layout.
-
-`vercel pull` fetches the project settings that build needs. It also writes
+you and then rewrites the result into Vercel's own output layout. `vercel pull`
+fetches the project settings that build needs, and writes
 `.vercel/.env.production.local` — which is why `.vercel` is gitignored.
 
-Building locally is what bakes your `.env.local` values in. A **cloud** build —
-a git push, or a plain `vercel deploy --prod` — has no `VITE_SUPABASE_*` unless
-you add them to the project's environment variables, and sync then silently
-falls back to local-only. Prebuilt is the flow that keeps sync working without
-putting the key in Vercel's settings.
+**Do not run both flows against the same project.** Each production deploy
+takes the alias from the last one, so a git push silently reverts a hand
+deploy, and a hand deploy ships a tree that `master` does not have. If you hand
+deploy at all, merge and push straight afterwards so the two agree.
 
 All three are free for this, serve HTTPS automatically, and honour the SPA
 rewrite (`public/_redirects` for Netlify and Cloudflare, `vercel.json` for
@@ -143,6 +169,13 @@ exempts, and which auto-follows every later `--prod` deploy without re-aliasing.
 Changing the URL changes the origin, and IndexedDB is scoped to the origin. An
 installed PWA on the old address stops working, and the local ledger there is
 stranded — sync before you switch, then sign in on the new URL to pull it back.
+
+**Removing an alias does not always keep it removed.** A later git deploy can
+re-attach the project's name-derived `.vercel.app` domain, putting the public
+URL you deleted straight back — with no notice, as a side effect of a push that
+had nothing to do with domains. Re-check with `npx vercel inspect
+<your-domain>` after any change to how the project deploys, and look at the
+`Aliases` list rather than trusting that a removal held.
 
 This is obscurity, not access control. Row-level security is still the thing
 protecting the data; an unguessable URL only keeps the app out of casual reach.
