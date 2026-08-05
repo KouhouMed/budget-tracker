@@ -66,12 +66,21 @@ export async function sendMagicLink(email: string): Promise<AuthResult> {
 /**
  * Sign out. The local ledger is untouched — signing out is not a data-loss
  * operation, it just stops syncing.
+ *
+ * `scope: 'local'` is deliberate and must not be dropped: supabase-js defaults
+ * to `'global'`, which revokes every refresh token the user holds. On a
+ * two-device install that means signing out on the laptop silently kills the
+ * phone's session at its next token refresh — indistinguishable, from the
+ * phone, from being unable to stay signed in on both at once.
+ *
+ * The cost is that a lost device keeps a valid refresh token; revoke it from
+ * the Supabase dashboard rather than by signing out here.
  */
 export async function signOut(): Promise<AuthResult> {
   const client = getSupabase();
   if (!client) return NOT_CONFIGURED;
 
-  const { error } = await client.auth.signOut();
+  const { error } = await client.auth.signOut({ scope: 'local' });
   if (error) return { ok: false, error: error.message };
 
   setUserId('');
