@@ -475,6 +475,113 @@ describe('pull', () => {
     expect(result.applied).toBe(0);
     expect(result.cursor).toBeNull();
   });
+
+  // -------------------------------------------------------------------------
+  // Paging. One cursor is shared by tables that page independently, so a table
+  // truncated at the limit must not be left behind the saved cursor.
+  // -------------------------------------------------------------------------
+
+  /** Increasing HLC stamps within one millisecond, ordered by the counter. */
+  const stamp = (n: number) => `2026-01-01T00:00:00.000Z|${String(n).padStart(5, '0')}|other`;
+  const laterStamp = '2026-06-01T00:00:00.000Z|00001|other';
+
+  const remotePayee = (id: string, name: string, updated_at: string): Row => ({
+    id,
+    user_id: 'user-1',
+    updated_at,
+    deleted_at: null,
+    name,
+    default_account_id: null,
+    notes: null,
+  });
+
+  it('drains a table past the page limit instead of stranding its tail', async () => {
+    transport.seed('accounts', remoteAccount('a1', 'One', stamp(1)));
+    transport.seed('accounts', remoteAccount('a2', 'Two', stamp(2)));
+    transport.seed('accounts', remoteAccount('a3', 'Three', stamp(3)));
+    // A later stamp in another table: the global max the cursor used to jump to.
+    transport.seed('payees', remotePayee('p1', 'Carrefour', laterStamp));
+
+    const result = await pull(transport, { database: db, limit: 2 });
+
+    const ids = (await createAccountsRepository(db).getAll()).map((a) => a.id).sort();
+    expect(ids).toEqual(['a1', 'a2', 'a3']);
+    expect(result.cursor).toBe(laterStamp);
+  });
+
+  it('holds the cursor at the watermark of a table stopped by the page cap', async () => {
+    transport.seed('accounts', remoteAccount('a1', 'One', stamp(1)));
+    transport.seed('accounts', remoteAccount('a2', 'Two', stamp(2)));
+    transport.seed('accounts', remoteAccount('a3', 'Three', stamp(3)));
+    transport.seed('payees', remotePayee('p1', 'Carrefour', laterStamp));
+
+    const first = await pull(transport, { database: db, limit: 2, maxPages: 1 });
+
+    // Accounts stopped after one page, so the cursor may not pass a2 — even
+    // though the payee carried a much later stamp.
+    expect(first.cursor).toBe(stamp(2));
+    expect((await createSyncStateRepository(db).get())?.last_pull_cursor).toBe(stamp(2));
+
+    const afterFirst = (await createAccountsRepository(db).getAll()).map((a) => a.id).sort();
+    expect(afterFirst).toEqual(['a1', 'a2']);
+
+    // The tail is still reachable: repeated pulls catch up.
+    let cursor = first.cursor;
+    for (let i = 0; i < 5; i++) {
+      const next = await pull(transport, { database: db, limit: 2, maxPages: 1 });
+      if (next.cursor === cursor) break;
+      cursor = next.cursor;
+    }
+
+    const ids = (await createAccountsRepository(db).getAll()).map((a) => a.id).sort();
+    expect(ids).toEqual(['a1', 'a2', 'a3']);
+    expect(await createPayeesRepository(db).count()).toBe(1);
+  });
+
+  it('drains transactions and splits past the page limit, balanced', async () => {
+    let n = 0;
+    for (let i = 0; i < 5; i++) {
+      transport.seed('transactions', {
+        id: `t${i}`,
+        user_id: 'user-1',
+        updated_at: stamp(++n),
+        deleted_at: null,
+        ...draftTx(`tx ${i}`),
+      });
+      for (const [suffix, value] of [
+        ['a', -4000],
+        ['b', 4000],
+      ] as const) {
+        transport.seed('splits', {
+          id: `s${i}${suffix}`,
+          user_id: 'user-1',
+          updated_at: stamp(++n),
+          deleted_at: null,
+          transaction_id: `t${i}`,
+          account_id: 'acct',
+          value_minor: value,
+          quantity_minor: value,
+          memo: null,
+          action: null,
+          reconcile_state: 'n',
+          reconcile_date: null,
+        });
+      }
+    }
+
+    const result = await pull(transport, { database: db, limit: 2 });
+
+    expect(result.rejectedUnbalanced).toBe(0);
+
+    const transactions = createTransactionsRepository(db);
+    expect(await transactions.count()).toBe(5);
+
+    for (let i = 0; i < 5; i++) {
+      const stored = await transactions.withSplits(`t${i}`);
+      expect(stored?.splits).toHaveLength(2);
+      expect(stored?.splits.reduce((sum, s) => sum + s.value_minor, 0)).toBe(0);
+    }
+  });
 });
 
 describe('push/pull round trip', () => {

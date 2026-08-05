@@ -35,9 +35,17 @@ import type { Row, SyncTransport } from './transport';
 
 export const DEFAULT_PULL_LIMIT = 500;
 
+/**
+ * Page cap per table per pull. At the default limit that is a 50k-row ceiling —
+ * enough to onboard a device in a single run, low enough that a server which
+ * keeps handing back full pages cannot spin here for ever.
+ */
+export const MAX_PULL_PAGES = 100;
+
 export interface PullOptions {
   database?: BudgetDb;
   limit?: number;
+  maxPages?: number;
 }
 
 export interface PullResult {
@@ -175,11 +183,82 @@ function advance(cursor: HlcString | null, candidate: string): HlcString {
   return compare(candidate, cursor) > 0 ? candidate : cursor;
 }
 
+/** The lower of two cursors. `null` — no cursor at all — is the lowest value. */
+function lower(a: HlcString | null, b: HlcString | null): HlcString | null {
+  if (a === null || b === null) return null;
+  return compare(a, b) < 0 ? a : b;
+}
+
+/** What one table's paging run consumed, and whether it reached the end. */
+interface Drained {
+  rows: Row[];
+  /** Highest `updated_at` among the rows fetched, or `null` if there were none. */
+  watermark: HlcString | null;
+  /** False when paging stopped early — the table still holds rows past `watermark`. */
+  complete: boolean;
+}
+
+/**
+ * Page through one table until the server runs out of rows.
+ *
+ * `fetchSince` returns at most `limit` rows, so a single call is only ever a
+ * prefix of what a table holds. Stopping there is what used to strand rows:
+ * the cursor is shared across tables, so it would jump to some other table's
+ * later stamp and this table's remainder became unreachable for good.
+ *
+ * Known limitation, pre-existing and out of scope here: `fetchSince` filters
+ * strictly `updated_at > cursor`, so two rows sharing an identical stamp across
+ * a page boundary would skip the second. HLC stamps carry a node id and a
+ * counter, so every app-issued write is unique; only the server-side
+ * `set_updated_at` fallback in `supabase/migrations/0001_helpers.sql` could in
+ * principle collide, for rows inserted by a single statement. Recorded so
+ * nobody assumes it was considered and dismissed.
+ */
+async function drainTable(
+  transport: SyncTransport,
+  table: SyncedTable,
+  startCursor: HlcString | null,
+  limit: number,
+  maxPages: number,
+): Promise<Drained> {
+  const rows: Row[] = [];
+  let watermark: HlcString | null = null;
+  let c = startCursor;
+
+  for (let page = 0; page < maxPages; page++) {
+    const batch = await transport.fetchSince(table, c, limit);
+
+    for (const row of batch) {
+      rows.push(row);
+      const stamp = row['updated_at'];
+      if (typeof stamp === 'string') watermark = advance(watermark, stamp);
+    }
+
+    // A short page means the server had nothing more past `c`.
+    if (batch.length < limit) return { rows, watermark, complete: true };
+
+    // Move to the last row of the page. If that stamp is unusable, or does not
+    // strictly move forward, the next fetch would return this same page for
+    // ever — stop, and let the caller treat the table as unfinished.
+    const stamp = (batch[batch.length - 1] as Row)['updated_at'];
+    if (typeof stamp !== 'string') return { rows, watermark, complete: false };
+    if (c !== null && compare(stamp, c) <= 0) return { rows, watermark, complete: false };
+    c = stamp;
+  }
+
+  // Page cap hit: there may well be more, so this table is unfinished.
+  return { rows, watermark, complete: false };
+}
+
 export async function pull(
   transport: SyncTransport,
   options: PullOptions = {},
 ): Promise<PullResult> {
-  const { database = defaultDb, limit = DEFAULT_PULL_LIMIT } = options;
+  const {
+    database = defaultDb,
+    limit = DEFAULT_PULL_LIMIT,
+    maxPages = MAX_PULL_PAGES,
+  } = options;
   const syncState = createSyncStateRepository(database);
   const conflictLog = createConflictLogRepository(database);
 
@@ -198,6 +277,22 @@ export async function pull(
   if (!transport.enabled) return result;
 
   let cursor = startCursor;
+
+  /**
+   * Ceilings the saved cursor may not pass. A table that stopped short of the
+   * end contributes its own watermark here — the point up to which it really
+   * was consumed.
+   *
+   * The asymmetry is deliberate: a table that drained completely contributes
+   * nothing. Re-fetching a few of its rows on the next pull is harmless, since
+   * the merge is idempotent and last-write-wins; skipping a row is not, since
+   * nothing will ever offer it again.
+   */
+  const ceilings: Array<HlcString | null> = [];
+  const noteDrain = (drained: Drained): void => {
+    if (!drained.complete) ceilings.push(drained.watermark ?? startCursor);
+  };
+
   const conflicts: Array<Omit<ConflictLogEntry, 'id' | 'resolved_at'>> = [];
   const writes: RowWrite[] = [];
   /** Merged remote rows, kept for the natural-key reconciliation below. */
@@ -225,9 +320,10 @@ export async function pull(
 
   // --- simple tables ------------------------------------------------------
   for (const table of SIMPLE_TABLES) {
-    const rows = await transport.fetchSince(table, startCursor, limit);
+    const drained = await drainTable(transport, table, startCursor, limit, maxPages);
+    noteDrain(drained);
 
-    for (const raw of rows) {
+    for (const raw of drained.rows) {
       if (!isSyncRow(raw)) {
         result.skipped++;
         continue;
@@ -258,8 +354,19 @@ export async function pull(
   }
 
   // --- transactions + splits, as one unit ---------------------------------
-  const changedTransactions = await transport.fetchSince('transactions', startCursor, limit);
-  const changedSplits = await transport.fetchSince('splits', startCursor, limit);
+  const drainedTransactions = await drainTable(
+    transport,
+    'transactions',
+    startCursor,
+    limit,
+    maxPages,
+  );
+  const drainedSplits = await drainTable(transport, 'splits', startCursor, limit, maxPages);
+  noteDrain(drainedTransactions);
+  noteDrain(drainedSplits);
+
+  const changedTransactions = drainedTransactions.rows;
+  const changedSplits = drainedSplits.rows;
 
   const affected = new Set<string>();
   for (const row of changedTransactions) {
@@ -373,10 +480,26 @@ export async function pull(
   await conflictLog.recordMany(conflicts);
   result.deduped = await reconcileNaturalKeys(database, merged);
 
-  if (cursor !== null && cursor !== startCursor) {
-    await syncState.patch({ last_pull_cursor: cursor, last_synced_at: new Date().toISOString() });
+  // The invariant, stated plainly: one shared `last_pull_cursor` across tables
+  // that paginate independently is only sound while *every* table has been
+  // consumed at least as far as that cursor. Advancing it to the global max
+  // while any table still lags strands that table's remainder for ever —
+  // `fetchSince` filters strictly `updated_at > cursor`, so rows left behind
+  // below the saved cursor are never offered again, and no resync, reinstall
+  // or sign-out brings them back.
+  //
+  // Hence: the global max, pulled down to the lowest ceiling any unfinished
+  // table imposed.
+  const saved = ceilings.reduce(lower, cursor);
+
+  // And never backwards: a lower cursor would re-merge harmlessly, but the
+  // saved value is a floor this device has already reported reaching.
+  if (saved !== null && (startCursor === null || compare(saved, startCursor) > 0)) {
+    await syncState.patch({ last_pull_cursor: saved, last_synced_at: new Date().toISOString() });
+    result.cursor = saved;
+  } else {
+    result.cursor = startCursor;
   }
-  result.cursor = cursor;
 
   return result;
 }
